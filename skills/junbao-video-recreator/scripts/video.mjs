@@ -8,12 +8,13 @@ const MAX_SLICE_MS = 60_000;
 const DEFAULT_SCENE_THRESHOLD = 0.27;
 const INTERVAL_MS = 2_000;
 const SHEET_CAPACITY = 12;
+const COMPARE_FRAME_BYTES = 32 * 32 * 3;
 const SCAN_FILTER = "scale=w='min(iw,640)':h='min(ih,640)':force_original_aspect_ratio=decrease";
 const JPEG_FILTER = "scale=w='min(iw,960)':h='min(ih,960)':force_original_aspect_ratio=decrease";
 
 const timeArg = (ms) => (ms / 1_000).toFixed(3);
 
-function run(program, options) {
+function run(program, options, binary = false) {
   return new Promise((resolve, reject) => {
     const child = spawn(program, options, { stdio: ["ignore", "pipe", "pipe"] });
     const stdout = [];
@@ -23,7 +24,8 @@ function run(program, options) {
     child.once("error", reject);
     child.once("close", (code) => {
       if (code === 0) {
-        resolve(Buffer.concat(stdout).toString("utf8"));
+        const output = Buffer.concat(stdout);
+        resolve(binary ? output : output.toString("utf8"));
       } else {
         reject(new Error(`${program} exited with status ${code}: ${Buffer.concat(stderr).toString("utf8").trim().slice(-2000)}`));
       }
@@ -31,8 +33,8 @@ function run(program, options) {
   });
 }
 
-async function ffmpeg(options) {
-  return run("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", ...options]);
+async function ffmpeg(options, binary = false) {
+  return run("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", ...options], binary);
 }
 
 async function readJson(file) {
@@ -152,21 +154,58 @@ async function writeEvidence(file, staging, frames) {
   }
 }
 
-async function writeContactSheets(staging, evidence, relativeDir) {
+function similarThumbnail(first, second) {
+  let total = 0;
+  let strong = 0;
+  for (let i = 0; i < first.length; i++) {
+    const change = Math.abs(first[i] - second[i]);
+    total += change;
+    if (change >= 18) strong++;
+  }
+  return total / first.length <= 3 && strong / first.length <= 0.04;
+}
+
+async function writeContactSheets(staging, evidence, relativeDir, cutTimes) {
   const sheetsDir = path.join(staging, "sheets");
+  const framesDir = path.join(staging, "sheet-frames");
   await mkdir(sheetsDir);
+  await mkdir(framesDir);
+  const thumbnails = await ffmpeg([
+    "-i", path.join(staging, "evidence", "%06d.jpg"),
+    "-vf", "scale=32:32:flags=area,format=rgb24", "-threads", "1", "-f", "rawvideo", "-"
+  ], true);
+  if (thumbnails.length !== evidence.length * COMPARE_FRAME_BYTES) throw new Error("Could not compare all evidence thumbnails.");
+  const kept = [];
+  let previous;
+  const protectedFrames = new Set([0, evidence.length - 1]);
+  for (const [index, frame] of evidence.entries()) {
+    if (cutTimes.has(frame.atMs)) {
+      protectedFrames.add(index);
+      protectedFrames.add(index - 1);
+    }
+  }
+  for (const [index, frame] of evidence.entries()) {
+    const start = index * COMPARE_FRAME_BYTES;
+    const thumbnail = thumbnails.subarray(start, start + COMPARE_FRAME_BYTES);
+    if (!protectedFrames.has(index) && similarThumbnail(previous, thumbnail)) continue;
+    kept.push(frame);
+    previous = thumbnail;
+    await link(path.join(staging, "evidence", path.basename(frame.path)),
+      path.join(framesDir, String(kept.length).padStart(6, "0") + ".jpg"));
+  }
   const filter = "scale=156:240:force_original_aspect_ratio=decrease,pad=156:240:(ow-iw)/2:(oh-ih)/2:white,setsar=1,tile=6x2:padding=4:margin=4:color=white";
   await ffmpeg([
-    "-start_number", "1", "-i", path.join(staging, "evidence", "%06d.jpg"), "-vf", filter,
+    "-start_number", "1", "-i", path.join(framesDir, "%06d.jpg"), "-vf", filter,
     "-fps_mode", "passthrough", "-q:v", "3", path.join(sheetsDir, "%03d.jpg"),
   ]);
+  await rm(framesDir, { recursive: true });
   const sheets = [];
-  for (let offset = 0; offset < evidence.length; offset += SHEET_CAPACITY) {
+  for (let offset = 0; offset < kept.length; offset += SHEET_CAPACITY) {
     const index = String(sheets.length + 1).padStart(3, "0");
     await stat(path.join(sheetsDir, `${index}.jpg`));
     sheets.push({
       path: `${relativeDir}/sheets/${index}.jpg`,
-      timesMs: evidence.slice(offset, offset + SHEET_CAPACITY).map(({ atMs }) => atMs),
+      timesMs: kept.slice(offset, offset + SHEET_CAPACITY).map(({ atMs }) => atMs),
     });
   }
   return sheets;
@@ -223,11 +262,12 @@ async function prepareSlice({ input, directory, runDir, base, original, sceneThr
       atMs: base.startMs + frame.atMs,
       path: `${relativeDir}/evidence/${String(index + 1).padStart(6, "0")}.jpg`,
     }));
-    const contactSheets = await writeContactSheets(staging, evidence, relativeDir);
+    const cutTimes = new Set(candidates.map((index) => base.startMs + frames[index].atMs));
+    const contactSheets = await writeContactSheets(staging, evidence, relativeDir, cutTimes);
     const slice = {
       ...base,
       path: `${relativeDir}/${name}`,
-      candidatesMs: [...new Set(candidates.map((index) => base.startMs + frames[index].atMs))],
+      candidatesMs: [...cutTimes],
       evidence,
       contactSheets,
     };

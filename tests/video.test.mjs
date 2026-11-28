@@ -56,7 +56,9 @@ test("162.5 seconds splits at 60-second boundaries and retains absolute shot evi
       assert.ok(slice.evidence.some((frame) => frame.atMs === cut));
       assert.ok(slice.evidence.some((frame) => frame.atMs === cut - 250));
     }
-    assert.deepEqual(slice.contactSheets.flatMap((sheet) => sheet.timesMs), slice.evidence.map((frame) => frame.atMs));
+    const sheetTimes = slice.contactSheets.flatMap(sheet => sheet.timesMs);
+    assert.deepEqual(sheetTimes, [slice.startMs, ...slice.candidatesMs.flatMap(cut => [cut - 250, cut]), slice.endMs - 250]);
+    assert.ok(sheetTimes.length < slice.evidence.length, 'static repeats stay available as local evidence without occupying the contact sheet');
   }
 
   const cached = path.join(runDir, result.slices[0].path);

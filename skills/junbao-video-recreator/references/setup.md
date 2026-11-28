@@ -8,7 +8,7 @@
 node "$HOME/.workbuddy/skills/junbao-video-recreator/scripts/cli.mjs" setup
 ```
 
-`setup` 和 `doctor` 分别报告本地分析和外部生图的状态。Node.js、FFmpeg、FFprobe 检查通过后，就可以拆解视频并导出双语提示词。完整的三视图、场景图和道具图需要再选一条生图路径。
+`setup` 和 `doctor` 分别报告本地分析和外部生图的状态。Node.js、FFmpeg、FFprobe 检查通过后，就可以拆解视频、提取可用音频和字幕并导出双语提示词。完整的三视图、场景图和道具图需要再选一条生图路径。分轨、转录和画面字幕识别依赖可选的本地引擎。
 
 ## 选择生图路径
 
@@ -27,6 +27,8 @@ node "$HOME/.workbuddy/skills/junbao-video-recreator/scripts/cli.mjs" setup
 
 如果当前宿主无法完成该服务的授权或读取模型，使用下方 API 路径，或先交付本地分析。
 
+如果目标是在 WorkBuddy 交付成片，选择 LibTV MCP，先确认账号能访问目标画布、模型和草稿工具，再走两次独立审批。 [WorkBuddy + LibTV 成片流程](workbuddy-libtv.md)
+
 ### B. 使用 API Key
 
 1. 选择 `higgsfieldKey`、`libtvKey` 或 `compatible` profile。在 `roles` 中，把需要出图的类型指向它。按服务文档填入实际模型、参考图限制和画幅。兼容服务还需要 `baseUrl` 和对应的尺寸参数。 [模型和参数说明](providers.md)
@@ -42,7 +44,7 @@ node "$HOME/.workbuddy/skills/junbao-video-recreator/scripts/cli.mjs" setup
 
 ### C. 先拆解视频
 
-对 WorkBuddy 说 **「用 Junbao 只做本地拆解和中英文提示词，暂不生图」**，然后附上视频。本地输出包含资产索引及缺项清单。配置完成后，用相同的运行目录接着生成。
+对 WorkBuddy 说 **「用 Junbao 只做本地拆解和中英文提示词，暂不生图」**，然后附上视频。本地输出包含资产索引、缺项清单和可用的音频及字幕。配置完成后，用相同的运行目录接着生成。
 
 ## 诊断结果怎么读
 
@@ -63,4 +65,5 @@ After installation, ask your host to **use junbao-video-recreator to check setup
 - Run `setup --init` to create a template at `~/.config/junbao-video-recreator/config.json`. Choose one or more profiles in `roles`. Keep your existing file if the command finds one. Use `--config <file>` if you work with a custom path.
 - **MCP**. In WorkBuddy, open **Connectors → Custom Connector** and add the provider's remote endpoint from the table above. Complete the provider authorization in your host. Confirm the model can accept evidence images and the required aspect ratio. Put the actual model ID in the chosen profile. [WorkBuddy connector guide](https://indonesia.tencentcloud.com/document/product/1316/84494)
 - **API**. Choose a Key or compatible API profile and set the corresponding local environment variable, or use `~/.config/junbao-video-recreator/credentials.env` in `KEY=value` format with POSIX permissions `0600`. Keep keys local. Rerun `setup` before generation. Credential presence alone leaves provider access and model capabilities to be verified. [Provider guide](providers.md)
-- **Local analysis**. Ask for analysis and bilingual prompts only if you want to start before connecting a provider. The same run can be resumed after setup.
+- **Local analysis**. Ask for analysis and bilingual prompts if you want to start before connecting a provider. The delivery also includes any available extracted audio and subtitles. The same run can be resumed after setup.
+- **Finished video**. Connect LibTV MCP in WorkBuddy and verify project and model access. Follow the [staged workflow](workbuddy-libtv.md) for separate image and video approvals.

@@ -12,10 +12,20 @@ const ratio = { '16:9': [16, 9], '21:9': [7, 3], '1:1': [1, 1] };
 
 const jobFile = (run, id) => path.join(run, 'jobs', assertId(id) + '.json');
 export const readJob = (run, id) => readOptionalJson(jobFile(run, id));
-const saveJob = (run, job) => writeJson(jobFile(run, job.assetId), job);
+async function saveJob(run, job) {
+  await writeJson(jobFile(run, job.assetId), job);
+  if (job.idempotencyKey && job.state !== 'retry') {
+    await writeJson(path.join(run, 'production', 'attempts', 'images', assertId(job.idempotencyKey) + '.json'), job);
+  }
+}
 
 export function requestHash(run, asset) {
   return createHash('sha256').update(JSON.stringify(assetRequest(run, asset))).digest('hex');
+}
+
+function jobMatchesRequest(run, asset, job) {
+  return Boolean(job && (job.requestHash === requestHash(run, asset) ||
+    (asset.styleFallback && job.requestHash === requestHash(run, { ...asset, style: undefined }))));
 }
 
 async function locked(run, id, action, scope = 'asset') {
@@ -42,7 +52,7 @@ function newJob(run, asset, provider, transport) {
 }
 
 function ensureCurrent(run, asset, job) {
-  if (job?.requestHash !== requestHash(run, asset)) {
+  if (!jobMatchesRequest(run, asset, job)) {
     throw new Error('Asset inputs changed for ' + asset.id + '. Use a new run for changed asset inputs.');
   }
 }
@@ -53,7 +63,7 @@ async function update(run, job, changes) {
   return next;
 }
 
-export async function reserveMcp(run, asset, provider) {
+export async function reserveMcp(run, asset, provider, { authorize, observedJob } = {}) {
   if (!mcpTypes.includes(provider)) throw new Error('Choose higgsfield-mcp or libtv-mcp.');
   return locked(run, asset.id, async () => {
     let job = await readJob(run, asset.id);
@@ -61,9 +71,15 @@ export async function reserveMcp(run, asset, provider) {
       ensureCurrent(run, asset, job);
       return { ...job, submit: false };
     }
-    job = newJob(run, asset, provider, provider);
+    if (asset.selected === false) throw new Error('Select this asset before reserving a task.');
+    if (asset.needsReview || asset.needsReference) throw new Error('Resolve the source evidence before reserving a task.');
+    if (provider === 'libtv-mcp' && !authorize) throw new Error('Prepare and confirm a LibTV canvas plan first.');
+    if (observedJob && provider !== 'libtv-mcp') throw new Error('Observed canvas jobs are supported for LibTV.');
+    const binding = authorize ? await authorize(job) : null;
+    job = { ...newJob(run, asset, provider, provider), ...(binding ? { binding } : {}),
+      ...(observedJob ? { state: 'submitted', jobId: observedJob } : {}) };
     await saveJob(run, job);
-    return { ...job, submit: true };
+    return { ...job, submit: !observedJob };
   });
 }
 
@@ -131,22 +147,30 @@ async function acceptImage(run, asset, job, image, model) {
   return update(run, job, { ...output, state: 'review', model: model ?? job.model, detail: null });
 }
 
-export async function recordMcp(run, asset, { jobId, imageFile, url, failure, model }) {
+export async function recordMcp(run, asset, { jobId, imageFile, url, failure, model, actualCredits }) {
   return locked(run, asset.id, async () => {
     let job = await readJob(run, asset.id);
     if (!job || !mcpTypes.includes(job.transport) || !runningStates.includes(job.state)) {
       throw new Error('Reserve an active MCP asset before recording a result.');
     }
     ensureCurrent(run, asset, job);
+    if (job.binding && model && job.binding.model !== model) throw new Error('The result reports a model different from the confirmed item.');
+    if (jobId && job.jobId && job.jobId !== jobId) throw new Error('This asset already has a different external job ID.');
+    if (actualCredits !== undefined) {
+      if (!Number.isFinite(actualCredits) || actualCredits < 0 || job.transport !== 'libtv-mcp') {
+        throw new Error('Record only confirmed nonnegative LibTV credits on LibTV jobs.');
+      }
+      job = await update(run, job, { actualCredits });
+    }
     if (jobId) {
-      if (job.jobId && job.jobId !== jobId) throw new Error('This asset already has a different external job ID.');
       job = await update(run, job, { jobId, model: model ?? job.model, state: 'submitted' });
     }
     if (failure) return update(run, job, { state: 'failed', detail: failure });
     if (imageFile || url) {
+      if (job.binding && !job.jobId) throw new Error('Record the completed external task ID before importing an image.');
       return acceptImage(run, asset, job, imageFile ? await readImage(imageFile) : await downloadImage(url), model);
     }
-    if (!jobId) throw new Error('Provide a job ID, an image, or a confirmed failure.');
+    if (!jobId && actualCredits === undefined) throw new Error('Provide a job ID, an image, a confirmed failure, or known credits.');
     return job;
   });
 }
@@ -250,6 +274,9 @@ async function generateOne(run, asset, name, profile, provider) {
 }
 
 export async function generateAsset(run, asset, name, profile, provider) {
+  if (asset.selected === false || asset.needsReview || asset.needsReference) {
+    throw new Error('Select the asset and resolve its source evidence before generation.');
+  }
   if (profile.type !== 'libtv-api') return generateOne(run, asset, name, profile, provider);
   return locked(run, 'libtv-session', async () => {
     const files = await readdir(path.join(run, 'jobs'));
@@ -268,7 +295,7 @@ export async function approvedFiles(run, catalog) {
   const missing = [];
   for (const asset of catalog.assets) {
     const job = await readJob(run, asset.id);
-    const current = job?.requestHash === requestHash(run, asset);
+    const current = jobMatchesRequest(run, asset, job);
     const expected = 'assets/' + directories[asset.type] + '/' + asset.id + '.png';
     if (current && job.state === 'ready' && job.file === expected) {
       const info = await stat(localFile(run, expected)).catch(error => {
@@ -280,7 +307,7 @@ export async function approvedFiles(run, catalog) {
         continue;
       }
     }
-    missing.push({ id: asset.id, state: current ? job.state : job ? 'stale' : 'pending' });
+    if (asset.selected !== false) missing.push({ id: asset.id, state: current ? job.state : job ? 'stale' : 'pending' });
   }
   return { ready, missing };
 }

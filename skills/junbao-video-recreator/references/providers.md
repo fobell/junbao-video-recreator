@@ -4,6 +4,8 @@ Select each asset's profile from `roles` in the user's configuration. Preserve t
 
 For initial setup and the WorkBuddy connector entry point, see [First-run setup](setup.md). The default configuration is `~/.config/junbao-video-recreator/config.json`. Pass `--config <file>` consistently to diagnostics and generation when using another location.
 
+For a staged WorkBuddy + LibTV video recreation, use the [separate image and video approval workflow](workbuddy-libtv.md).
+
 ## API profiles
 
 For `higgsfield-api`, `libtv-api`, and `images-edits`, call `generate --run <run-dir>`. Add `--config <config-file>` to use a custom configuration file or `--asset <id>` to work on a single asset. Use `doctor` for local configuration and credential presence checks. Inspect resulting images and record visual review before exporting.
