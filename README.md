@@ -72,10 +72,10 @@ External generation validation for this release:
 
 | Route | Verified |
 | --- | --- |
-| Higgsfield MCP | Live model capability lookup and cost quote. Local submission tracking and review tests. |
+| Higgsfield MCP | Live lookup, quote, reference upload, and Seedream 5.0 Lite generation. An original synthetic 16:9 character sheet passed visual review and was packaged. |
 | LibTV MCP | Official workflow and local reservation, recovery, and review tests. A connected LibTV account is required for a live run. |
 | Higgsfield Key API, LibTV Key API, Images Edits API | Mocked requests and responses for upload, generation, and results. Live runs require the respective credentials. |
 
-The release archive can be unpacked and run independently of this repository. The WorkBuddy import path follows Tencent's published instructions. Use the same local CLI and chosen provider after import.
+Installation was tested in a clean project for Codex, Claude Code, and Cursor, and the release archive runs independently after extraction. The WorkBuddy import path follows Tencent's published instructions. Desktop import has not been verified.
 
 The frame-analysis and bilingual prompting workflow takes inspiration from [FFmpeg Video Recreator](https://github.com/ninemouth/ffmpeg-video-recreator) and [Video Prompt Reverse](https://github.com/LunarXuan/video-prompt-reverse). [MIT license](LICENSE)
