@@ -1,0 +1,46 @@
+{
+  "roles": {
+    "character": "compatible",
+    "location": "compatible",
+    "prop": "compatible"
+  },
+  "profiles": {
+    "compatible": {
+      "type": "images-edits",
+      "baseUrl": "https://images.example.invalid/v1",
+      "model": "your-reference-image-model",
+      "keyEnv": "IMAGE_API_KEY",
+      "referenceField": "image[]",
+      "maxReferences": 4,
+      "sizes": {
+        "1:1": "1024x1024",
+        "16:9": "1920x1080",
+        "21:9": "2520x1080"
+      }
+    },
+    "higgsfieldMcp": {
+      "type": "higgsfield-mcp",
+      "model": "your-higgsfield-mcp-image-model-id"
+    },
+    "higgsfieldKey": {
+      "type": "higgsfield-api",
+      "model": "bytedance/seedream/v5.0/pro/edit",
+      "keyEnv": "HF_API_KEY",
+      "referenceField": "image_urls",
+      "aspectField": "aspect_ratio",
+      "maxReferences": 10,
+      "supportedAspectRatios": ["1:1", "16:9", "21:9"],
+      "extraParams": {"resolution": "1k"}
+    },
+    "libtvMcp": {
+      "type": "libtv-mcp",
+      "model": "your-libtv-mcp-image-model-id"
+    },
+    "libtvKey": {
+      "type": "libtv-api",
+      "model": "auto",
+      "keyEnv": "LIBTV_ACCESS_KEY",
+      "maxReferences": 4
+    }
+  }
+}
