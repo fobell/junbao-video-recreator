@@ -2,9 +2,11 @@
 
 Select each asset's profile from `roles` in the user's configuration. Preserve the selected model and the requested aspect ratio. Check support for source images and the planned number of references before calling the provider. Use the selected evidence frames for this asset and keep the source video local. Provider availability and model parameters are determined by the user's account and the provider's current schema.
 
+For initial setup and the WorkBuddy connector entry point, see [First-run setup](setup.md). The default configuration is `~/.config/junbao-video-recreator/config.json`. Pass `--config <file>` consistently to diagnostics and generation when using another location.
+
 ## API profiles
 
-For `higgsfield-api`, `libtv-api`, and `images-edits`, call `generate --run <run-dir> --config <config-file>`. Add `--asset <id>` to work on a single asset. Use `doctor --config <config-file>` to check local configuration. Inspect resulting images and record visual review before exporting.
+For `higgsfield-api`, `libtv-api`, and `images-edits`, call `generate --run <run-dir>`. Add `--config <config-file>` to use a custom configuration file or `--asset <id>` to work on a single asset. Use `doctor` for local configuration and credential presence checks. Inspect resulting images and record visual review before exporting.
 
 - `higgsfield-api` uses the complete copied API credential in `HF_API_KEY` by default. Set `model` to the model's API endpoint path, `referenceField` and `aspectField` to the documented input field names, and set `maxReferences` and `supportedAspectRatios` from the selected model's contract. `extraParams` may contain documented model options. The example profile shows Seedream 5.0 Pro Edit. [Higgsfield API quick start](https://open.higgsfield.ai/quick-start) · [Example model contract](https://open.higgsfield.ai/models/bytedance/seedream/v5.0/pro/edit/api-reference)
 - `libtv-api` uses `LIBTV_ACCESS_KEY` by default for the documented legacy Agent-IM route. This interface accepts a natural-language model request and leaves selection to LibTV. Use the typed MCP route when an exact model is required. Verify that the access key still works with LibTV. Junbao serializes Key jobs within each run because the account may reuse a session. Run one Junbao Key job at a time per LibTV account across separate runs. [LibTV Agent-IM](https://github.com/libtv-labs/libtv-skills)

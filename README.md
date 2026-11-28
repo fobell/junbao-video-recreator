@@ -16,13 +16,15 @@
 npx skills add fobell/junbao-video-recreator --skill junbao-video-recreator
 ```
 
-安装时选择 Codex、Claude Code 或 Cursor。WorkBuddy 在「添加技能 → 上传技能」导入 [Release ZIP](https://github.com/fobell/junbao-video-recreator/releases)，再在所用宿主连接 MCP 或配置 API。 [Agent Skills 安装工具](https://github.com/vercel-labs/skills) · [WorkBuddy 导入](https://indonesia.tencentcloud.com/document/product/1316/84503)
+安装时选择 Codex、Claude Code 或 Cursor。WorkBuddy 在「添加技能 → 上传技能」导入 [Release ZIP](https://github.com/fobell/junbao-video-recreator/releases)。 [Agent Skills 安装工具](https://github.com/vercel-labs/skills) · [WorkBuddy 导入](https://indonesia.tencentcloud.com/document/product/1316/84503)
+
+**安装后的第一步**。在新对话中发送「使用 junbao-video-recreator 检查配置，告诉我下一步」，无需上传视频。`setup` 会分别显示本地分析和外部生图的状态。若尚未设置生图，可连接 Higgsfield 或 LibTV MCP、配置 API Key，或先做本地分析。 [安装后配置指南](skills/junbao-video-recreator/references/setup.md)
 
 在对话中调用 `$junbao-video-recreator` 并附上视频，例如「用 Junbao 拆解这条视频，用我的外部生图配置，输出 21:9 场景图和 30 秒中英提示词」。可另附版式示例。宿主负责看图和给镜头做语义标注，本地脚本负责视频切片、抽帧、校验、续跑和打包。
 
 ## 配置生图
 
-复制 [配置示例](skills/junbao-video-recreator/references/config.example.json)，填入模型实际支持的字段和画幅，让 `roles` 指向每类素材使用的 profile。各类别可以使用不同的模型。
+让 Skill 运行 `setup --init`，在 `~/.config/junbao-video-recreator/config.json` 创建配置模板。填入模型实际支持的字段和画幅，让 `roles` 指向每类素材使用的 profile。各类别可以使用不同的模型。完成后再运行 `setup`，检查是否缺少配置或凭据。MCP 连接和模型的实际可用性由当前宿主验证。 [配置示例](skills/junbao-video-recreator/references/config.example.json)
 
 | 路径 | 凭据来源 |
 | --- | --- |
@@ -51,13 +53,15 @@ Use a host with vision, filesystem, and terminal access. Requires Node.js 22.20+
 npx skills add fobell/junbao-video-recreator --skill junbao-video-recreator
 ```
 
-Choose Codex, Claude Code, or Cursor in the installer. In WorkBuddy use **Add Skill → Upload Skill** to import the [release ZIP](https://github.com/fobell/junbao-video-recreator/releases). Configure the external provider in your host. [Skills installer](https://github.com/vercel-labs/skills) · [WorkBuddy import](https://indonesia.tencentcloud.com/document/product/1316/84503)
+Choose Codex, Claude Code, or Cursor in the installer. In WorkBuddy use **Add Skill → Upload Skill** to import the [release ZIP](https://github.com/fobell/junbao-video-recreator/releases). [Skills installer](https://github.com/vercel-labs/skills) · [WorkBuddy import](https://indonesia.tencentcloud.com/document/product/1316/84503)
+
+**First step after installation**. Open a new chat and ask, “Use junbao-video-recreator to check setup and tell me what to do next.” No video is required. The check reports local analysis and external generation separately. Choose Higgsfield or LibTV MCP, an API Key profile, or local analysis only. [First-run setup guide](skills/junbao-video-recreator/references/setup.md#english)
 
 Invoke `$junbao-video-recreator`, attach a video, and specify the configuration and any format overrides. For example, “Recreate this video's asset references with my external provider. Use 21:9 location images and 30-second prompts.” Follow the [skill workflow](skills/junbao-video-recreator/SKILL.md) for local commands. The host handles semantic frame analysis and visual approval. The scripts manage video slicing, evidence, provider tasks, and delivery files.
 
 ### Choose a provider
 
-Copy the [example configuration](skills/junbao-video-recreator/references/config.example.json) and assign profiles to `character`, `location`, and `prop`. Select models and limits supported by your account. Connect the selected Higgsfield or LibTV MCP in your host, or set the relevant API key in the local environment. The default key names are `HF_API_KEY`, `LIBTV_ACCESS_KEY`, and `IMAGE_API_KEY`. The CLI also reads `~/.config/junbao-video-recreator/credentials.env` in `KEY=value` format with POSIX permissions `0600`. Existing environment variables take precedence. See the [provider guide](skills/junbao-video-recreator/references/providers.md) for the exact model and file-upload requirements.
+Run `setup --init` to create a template at `~/.config/junbao-video-recreator/config.json`, then assign profiles to `character`, `location`, and `prop`. Select models and limits supported by your account. Connect the selected Higgsfield or LibTV MCP in your host, or set the relevant API key in the local environment. The default key names are `HF_API_KEY`, `LIBTV_ACCESS_KEY`, and `IMAGE_API_KEY`. The CLI also reads `~/.config/junbao-video-recreator/credentials.env` in `KEY=value` format with POSIX permissions `0600`. Existing environment variables take precedence. Rerun `setup` to check the configuration. [Example configuration](skills/junbao-video-recreator/references/config.example.json) · [Provider guide](skills/junbao-video-recreator/references/providers.md)
 
 Delivery includes approved PNGs, the paired prompt files, `manifest.json`, and `missing.json`. With no connected image provider, the host can still deliver the local analysis and prompts. The asset index identifies areas inferred from limited source visibility.
 
@@ -76,6 +80,6 @@ External generation validation for this release:
 | LibTV MCP | Official workflow and local reservation, recovery, and review tests. A connected LibTV account is required for a live run. |
 | Higgsfield Key API, LibTV Key API, Images Edits API | Mocked requests and responses for upload, generation, and results. Live runs require the respective credentials. |
 
-Installation was tested in a clean project for Codex, Claude Code, and Cursor, and the release archive runs independently after extraction. The WorkBuddy import path follows Tencent's published instructions. Desktop import has not been verified.
+Installation was tested in a clean project for Codex, Claude Code, and Cursor, and the release archive runs independently after extraction. A user confirmed WorkBuddy desktop import and the local environment check.
 
 The frame-analysis and bilingual prompting workflow takes inspiration from [FFmpeg Video Recreator](https://github.com/ninemouth/ffmpeg-video-recreator) and [Video Prompt Reverse](https://github.com/LunarXuan/video-prompt-reverse). [MIT license](LICENSE)

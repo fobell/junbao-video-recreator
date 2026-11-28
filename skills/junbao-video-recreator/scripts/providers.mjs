@@ -161,16 +161,23 @@ async function loadReference(path) {
   return { blob: new Blob([bytes], { type }), bytes, type, name: 'reference.' + extension };
 }
 
-function makeClient(profile, options) {
-  const [defaultBase, defaultKey, scheme] = defaults[profile.type];
-  const base = getBase(profile.baseUrl ?? defaultBase, profile.type === 'images-edits');
-  const keyEnv = profile.keyEnv ?? defaultKey;
+export function providerKeyVariable(profile) {
+  const keyEnv = profile.keyEnv ?? defaults[profile.type]?.[1];
   if (typeof keyEnv !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyEnv)) {
     throw providerError('keyEnv must be an environment variable name.', true);
   }
+  return keyEnv;
+}
+
+function makeClient(profile, options) {
+  const [defaultBase, , scheme] = defaults[profile.type];
+  const base = getBase(profile.baseUrl ?? defaultBase, profile.type === 'images-edits');
+  const keyEnv = providerKeyVariable(profile);
   const key = options.env[keyEnv]?.trim();
   if (!key || /[\r\n]/.test(key)) {
-    throw providerError('Set the provider credential in the ' + keyEnv + ' environment variable.', true);
+    throw Object.assign(providerError('Set the provider credential in the ' + keyEnv + ' environment variable.', true), {
+      code: 'MISSING_PROVIDER_KEY'
+    });
   }
   const timeoutMs = profile.timeoutMs ?? 60_000;
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 3_600_000) {

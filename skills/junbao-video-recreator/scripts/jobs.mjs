@@ -3,7 +3,7 @@ import { copyFile, mkdir, open, readFile, readdir, rm, stat, writeFile } from 'n
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { assetRequest, assertId, directories, localFile, readJson, readOptionalJson, writeJson } from './core.mjs';
+import { assetRequest, assertId, directories, localFile, readJson, readOptionalJson, roles, writeJson } from './core.mjs';
 
 export const mcpTypes = ['higgsfield-mcp', 'libtv-mcp'];
 const runningStates = ['submitting', 'submitted'];
@@ -173,10 +173,18 @@ export async function retryAsset(run, asset) {
   });
 }
 
-export async function loadConfig(file) {
+export const userConfigDir = path.join(homedir(), '.config', 'junbao-video-recreator');
+export const defaultConfigPath = path.join(userConfigDir, 'config.json');
+export const credentialsPath = path.join(userConfigDir, 'credentials.env');
+
+export async function loadConfig(file = defaultConfigPath) {
   const config = await readJson(path.resolve(file));
-  if (!config?.profiles || !config?.roles) throw new Error('Configuration requires profiles and roles maps.');
-  for (const name of Object.values(config.roles)) {
+  const isMap = value => value && typeof value === 'object' && !Array.isArray(value);
+  if (!isMap(config?.profiles) || !isMap(config?.roles)) {
+    throw new Error('Configuration requires profiles and roles maps.');
+  }
+  for (const [role, name] of Object.entries(config.roles)) {
+    if (!roles.includes(role)) throw new Error('A configured role must be character, location, or prop.');
     if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(name) ||
       !Object.hasOwn(config.profiles, name)) throw new Error('A role names an invalid or unknown profile.');
   }
@@ -184,7 +192,7 @@ export async function loadConfig(file) {
 }
 
 export async function loadEnv() {
-  const file = path.join(homedir(), '.config', 'junbao-video-recreator', 'credentials.env');
+  const file = credentialsPath;
   const env = { ...process.env };
   try {
     const metadata = await stat(file);

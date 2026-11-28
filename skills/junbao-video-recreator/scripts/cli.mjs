@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import * as video from './video.mjs';
@@ -6,15 +5,17 @@ import { assetRequest, atomicWrite, buildRun, loadAsset, loadCatalog, localFile,
 import { approvedFiles, generateAsset, loadConfig, loadEnv, mcpTypes, readJob, recordMcp, reserveMcp, reviewAsset, retryAsset } from './jobs.mjs';
 import { createProvider } from './providers.mjs';
 import { zip } from './archive.mjs';
+import { checkProfile, checkSetup, resolveConfigPath } from './onboarding.mjs';
 
 const usage = [
   'junbao-video-recreator',
   '  doctor [--config FILE]',
+  '  setup [--init] [--config FILE]',
   '  prepare VIDEO --run DIR',
   '  capture --run DIR --at MILLISECONDS',
   '  build --run DIR [--segment 15|30] [--scene-aspect 16:9|21:9]',
   '  requests --run DIR',
-  '  generate --run DIR --config FILE [--asset ID]',
+  '  generate --run DIR [--config FILE] [--asset ID]',
   '  reserve --run DIR --asset ID --provider higgsfield-mcp|libtv-mcp',
   '  record --run DIR --asset ID [--job ID] [--image FILE|--url URL] [--failure REASON] [--model ID]',
   '  review --run DIR --asset ID --pass|--fail REASON',
@@ -23,7 +24,7 @@ const usage = [
 ].join('\n');
 
 const definitions = {
-  doctor: ['config'], prepare: ['run'], capture: ['run', 'at'], build: ['run', 'segment', 'scene-aspect'],
+  doctor: ['config'], setup: ['config', 'init'], prepare: ['run'], capture: ['run', 'at'], build: ['run', 'segment', 'scene-aspect'],
   requests: ['run'], generate: ['run', 'config', 'asset'],
   reserve: ['run', 'asset', 'provider'], record: ['run', 'asset', 'job', 'image', 'url', 'failure', 'model'],
   review: ['run', 'asset', 'pass', 'fail'], retry: ['run', 'asset'], package: ['run', 'out']
@@ -42,7 +43,7 @@ function argsFor(command, args) {
     if (!definitions[command].includes(option) || Object.hasOwn(options, option)) {
       throw new Error('Unexpected or duplicate option ' + arg + '.');
     }
-    if (option === 'pass') options[option] = true;
+    if (option === 'pass' || option === 'init') options[option] = true;
     else {
       const value = args[++index];
       if (!value || value.startsWith('--')) throw new Error('Missing value for ' + arg + '.');
@@ -56,30 +57,6 @@ function argsFor(command, args) {
 function option(options, key) {
   if (typeof options[key] !== 'string' || !options[key]) throw new Error('Provide --' + key + '.');
   return options[key];
-}
-
-async function doctor(options) {
-  const dependencies = ['ffmpeg', 'ffprobe'].map(binary => ({
-    binary, available: spawnSync(binary, ['-version'], { stdio: 'ignore' }).status === 0
-  }));
-  const profileResults = {};
-  if (options.config) {
-    const config = await loadConfig(options.config);
-    const env = await loadEnv();
-    for (const [name, profile] of Object.entries(config.profiles)) {
-      if (mcpTypes.includes(profile.type)) profileResults[name] = 'connect in host and verify chosen model';
-      else {
-        try {
-          createProvider(profile, { env });
-          profileResults[name] = 'configuration available; connection unverified';
-        } catch (error) {
-          profileResults[name] = error.message;
-        }
-      }
-    }
-  }
-  if (dependencies.some(dependency => !dependency.available)) process.exitCode = 1;
-  return { node: process.version, dependencies, profiles: profileResults };
 }
 
 async function packageRun(run, destination) {
@@ -117,7 +94,11 @@ async function main() {
   }
   if (!Object.hasOwn(definitions, command)) throw new Error('Unknown command. Run with --help.');
   const { options, positional } = argsFor(command, rest);
-  if (command === 'doctor') return doctor(options);
+  if (command === 'doctor' || command === 'setup') {
+    const report = await checkSetup(options);
+    if (report.localAnalysis === 'blocked') process.exitCode = 1;
+    return report;
+  }
   const run = path.resolve(option(options, 'run'));
   if (command === 'prepare') return video.prepareVideo({ input: positional[0], runDir: run });
   if (command === 'capture') return video.captureEvidence({ runDir: run, atMs: Number(option(options, 'at')) });
@@ -132,15 +113,29 @@ async function main() {
     })));
   }
   if (command === 'generate') {
-    const config = await loadConfig(option(options, 'config'));
+    const file = resolveConfigPath(options.config);
+    const config = await loadConfig(file).catch(error => {
+      if (error.code === 'ENOENT') {
+        throw new Error('No provider config at ' + file + '. Run setup --init, or pass --config FILE.');
+      }
+      throw error;
+    });
     const env = await loadEnv();
     const assets = options.asset ? [await loadAsset(run, options.asset)] : (await loadCatalog(run)).assets;
     const results = [];
     for (const asset of assets) {
       const name = config.roles[asset.type];
+      if (!name) {
+        results.push({ assetId: asset.id, state: 'provider-not-configured' });
+        continue;
+      }
       const profile = config.profiles[name];
-      if (!profile || mcpTypes.includes(profile.type)) {
-        results.push({ assetId: asset.id, state: profile ? 'use-host-mcp' : 'provider-not-configured', profile: name });
+      const readiness = checkProfile(profile, env);
+      if (readiness.status !== 'configured_unverified') {
+        const hostMcp = readiness.status === 'needs_host_check' && mcpTypes.includes(profile?.type);
+        results.push({ assetId: asset.id, profile: name,
+          state: hostMcp ? 'use-host-mcp' : readiness.status, detail: readiness.detail });
+        if (!hostMcp) process.exitCode = 1;
         continue;
       }
       try {
