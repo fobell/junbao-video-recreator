@@ -104,7 +104,7 @@ test('final mux overrides generated audio and shows reviewed captions while keep
         '-vf', 'format=gray', '-f', 'rawvideo', '-'], { encoding: 'buffer' });
       return stdout.filter(value => value > 200).length;
     };
-    assert.ok(await brightPixels(0.3) > 0, 'reviewed words must appear in rendered frames');
+    assert.ok(await brightPixels(0.3) > 0, `reviewed words must appear in frames rendered by ${assembled.subtitles.engine}`);
     assert.equal(await brightPixels(0.1), 0, 'pre-roll frame stays clean');
     assert.equal(await brightPixels(0.7), 0, 'words do not persist beyond their end');
   } else {

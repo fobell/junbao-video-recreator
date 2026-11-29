@@ -247,8 +247,13 @@ async function planCaptionMux({ captionFile, durationMs, width, height, staging,
   const encode = ['-c:v', 'libx264', '-crf', '18', '-preset', 'veryfast', '-pix_fmt', 'yuv420p'];
   const { stdout: filters } = await exec('ffmpeg', ['-hide_banner', '-filters']);
   if (/^\s*[.A-Z]{2,3}\s+subtitles\s+V->V/m.test(filters)) {
+    // The SRT decoder defaults to a 384 × 288 design grid. A frame-sized grid keeps
+    // the font and outline in output pixels, even on small previews.
+    const fontSize = Math.max(13, Math.round(height * 0.035));
+    const style = [`PlayResX=${width}`, `PlayResY=${height}`, `FontSize=${fontSize}`, 'Alignment=2',
+      `MarginV=${Math.round(height * 0.08)}`, `Outline=${Math.max(1, Math.round(fontSize * 0.08))}`, 'Shadow=0'];
     return { mode: 'burned', engine: 'libass', input: [], output: [], video: ['-map', videoMap, '-vf',
-      'subtitles=filename=reviewed-captions.srt:force_style=Alignment=2', ...encode] };
+      `subtitles=filename=reviewed-captions.srt:force_style='${style.join(',')}'`, ...encode] };
   }
   let detail;
   for (const executable of await pythonChoices(python, 'subtitles')) {
