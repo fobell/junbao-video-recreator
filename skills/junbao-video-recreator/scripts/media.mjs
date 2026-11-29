@@ -1,18 +1,20 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { localFile, readOptionalJson, writeJson } from './core.mjs';
+import { loadSoundtrackForAssembly, soundtrackRanges } from './soundtrack.mjs';
 
 const exec = promisify(execFile);
 const helper = fileURLToPath(new URL('./media-local.py', import.meta.url));
+const subtitleHelper = fileURLToPath(new URL('./subtitle-overlay.py', import.meta.url));
 const videoRate = 24;
 const sampleRate = 48_000;
 const textSubtitleCodecs = new Set(['ass', 'ssa', 'mov_text', 'subrip', 'text', 'webvtt', 'sami', 'microdvd', 'jacosub', 'mpl2', 'pjs', 'realtext', 'stl', 'subviewer', 'subviewer1', 'vplayer']);
-const ffmpeg = args => exec('ffmpeg', ['-nostdin', '-v', 'error', '-y', ...args]);
+const ffmpeg = (args, options) => exec('ffmpeg', ['-nostdin', '-v', 'error', '-y', ...args], options);
 const clock = ms => (ms / 1_000).toFixed(6);
 const millis = seconds => Number.isFinite(Number(seconds)) ? Math.round(Number(seconds) * 1000) : null;
 const workDir = async run => {
@@ -238,6 +240,32 @@ async function normalizeClips(ordered, width, height, staging) {
   return ['-f', 'concat', '-safe', '1', '-i', list];
 }
 
+async function planCaptionMux({ captionFile, durationMs, width, height, staging, nextInput, videoMap, python }) {
+  if (!captionFile) return { mode: 'none', input: [], video: ['-map', videoMap, '-c:v', 'copy'], output: [] };
+  await copyFile(captionFile, path.join(staging, 'reviewed-captions.srt'));
+  // A run-local constant filename avoids escaping localized paths inside FFmpeg's filter syntax.
+  const encode = ['-c:v', 'libx264', '-crf', '18', '-preset', 'veryfast', '-pix_fmt', 'yuv420p'];
+  const { stdout: filters } = await exec('ffmpeg', ['-hide_banner', '-filters']);
+  if (/^\s*[.A-Z]{2,3}\s+subtitles\s+V->V/m.test(filters)) {
+    return { mode: 'burned', engine: 'libass', input: [], output: [], video: ['-map', videoMap, '-vf',
+      'subtitles=filename=reviewed-captions.srt:force_style=Alignment=2', ...encode] };
+  }
+  let detail;
+  for (const executable of await pythonChoices(python, 'subtitles')) {
+    try {
+      await exec(executable, [subtitleHelper, captionFile, staging, String(width), String(height), String(durationMs)], { windowsHide: true });
+      const y = Math.round(height * 0.08);
+      return { mode: 'burned', engine: 'pillow', output: [], input: ['-f', 'concat', '-safe', '0', '-i', path.join(staging, 'caption-overlay.ffconcat')],
+        video: ['-filter_complex_threads', '1', '-filter_complex',
+          `[${videoMap}][${nextInput}:v:0]overlay=x=0:y=H-h-${y}:eof_action=pass:format=auto[captioned]`, '-map', '[captioned]', ...encode] };
+    } catch (error) {
+      detail = failure(error);
+    }
+  }
+  return { mode: 'soft', engine: 'mov_text', detail, input: ['-i', captionFile], video: ['-map', videoMap, '-c:v', 'copy'],
+    output: ['-map', `${nextInput}:s:0`, '-c:s', 'mov_text', '-disposition:s:0', 'default'] };
+}
+
 /** Join generated shots and place the corresponding ranges of the original soundtrack underneath. */
 export function assembleVideo(options) {
   return composeVideo(options);
@@ -249,7 +277,7 @@ export async function importTimelineVideo(options) {
   return composeVideo(options);
 }
 
-async function composeVideo({ input, runDir, clips, output, exportFile } = {}) {
+async function composeVideo({ input, runDir, clips, output, exportFile, soundtrack, python } = {}) {
   const source = await validateInput(input);
   const run = path.resolve(runDir);
   const destination = path.resolve(output ?? path.join(run, 'video', 'recreated.mp4'));
@@ -300,6 +328,9 @@ async function composeVideo({ input, runDir, clips, output, exportFile } = {}) {
   if (timelineInfo && Math.abs(timelineInfo.durationMs - wantedMs) > assemblyToleranceMs) {
     throw new Error('The LibTV export duration does not match the total kept source ranges.');
   }
+  const prepared = soundtrack ? await loadSoundtrackForAssembly(run, soundtrack, sourceSha256,
+    soundtrackRanges(ordered, info.durationMs), wantedMs) : null;
+  const hasAudio = prepared ? Boolean(prepared.audioFile) : Boolean(info.audio);
   const staging = await workDir(run);
   await mkdir(path.dirname(destination), { recursive: true });
   const outputStaging = await mkdtemp(path.join(path.dirname(destination), '.junbao-output-'));
@@ -324,32 +355,50 @@ async function composeVideo({ input, runDir, clips, output, exportFile } = {}) {
     } else {
       videoInput = await normalizeClips(ordered, width, height, staging);
     }
+    const caption = await planCaptionMux({ captionFile: prepared?.captionFile, durationMs: wantedMs,
+      width, height, staging, nextInput: hasAudio ? 2 : 1, videoMap, python });
+    let audioInput = [];
+    let audioOutput = ['-an'];
+    if (prepared?.audioFile) {
+      audioInput = ['-i', prepared.audioFile];
+      audioOutput = ['-map', '1:a:0', ...(soundtrack.selectedAudio.codec === 'aac' ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k'])];
+    } else if (!prepared && info.audio) {
+      audioInput = ['-i', source];
+      audioOutput = ['-filter_complex', audioFilter(info, ordered), '-map', '[a]', '-c:a', 'aac', '-b:a', '192k'];
+    }
     const temporary = path.join(outputStaging, 'recreated.mp4');
-    await ffmpeg([...videoInput,
-      ...(info.audio ? ['-i', source, '-filter_complex', audioFilter(info, ordered)] : []),
-      '-map', videoMap, '-c:v', 'copy', ...(info.audio ? ['-map', '[a]', '-c:a', 'aac', '-b:a', '192k'] : ['-an']),
-      '-movflags', '+faststart', temporary]);
+    await ffmpeg([...videoInput, ...audioInput, ...caption.input, ...caption.video, ...audioOutput, ...caption.output,
+      '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', temporary], { cwd: staging });
     const verified = await probe(temporary);
     const finalAudio = millis(verified.audio?.duration);
     const formatMs = millis(verified.format.duration);
     const validVideo = verified.video.codec_name === 'h264' && verified.width === width && verified.height === height &&
       Math.abs(verified.durationMs - wantedMs) <= assemblyToleranceMs && formatMs !== null &&
       Math.abs(formatMs - wantedMs) <= assemblyToleranceMs;
-    const validAudio = info.audio
+    const validAudio = hasAudio
       ? verified.audio?.codec_name === 'aac' && finalAudio !== null && Math.abs(finalAudio - wantedMs) <= assemblyToleranceMs
       : !verified.audio;
-    if (!validVideo || !validAudio) {
+    const validCaptions = caption.mode !== 'soft' || verified.subtitles.some(track => track.codec_name === 'mov_text');
+    if (!validVideo || !validAudio || !validCaptions) {
       throw new Error('Assembled video failed playback metadata and timing verification.');
     }
     await rename(temporary, destination);
     const relative = path.relative(run, destination);
     const packaged = !relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative);
+    let audio = { status: 'not-found' };
+    if (prepared) {
+      audio = hasAudio ? { mode: soundtrack.mode, source: soundtrack.selectedAudio.path, outputDurationMs: finalAudio }
+        : { mode: soundtrack.mode, status: 'silent' };
+    } else if (info.audio) {
+      audio = { ...trackDetails(info.audio, info.timelineStartMs), source: 'original-mix', outputDurationMs: finalAudio };
+    }
     const report = { version: 1, sourceSha256, method: timeline ? 'libtv-timeline' : 'local-ffmpeg',
-      ...(timelineInfo ? { timeline: { durationMs: timelineInfo.durationMs, videoStreamCopied: copiedTimelineVideo } } : {}),
+      ...(timelineInfo ? { timeline: { durationMs: timelineInfo.durationMs, videoStreamCopied: copiedTimelineVideo && caption.mode !== 'burned' } } : {}),
       path: packaged ? relative.split(path.sep).join('/') : null, output: destination,
       durationMs: formatMs, targetDurationMs: wantedMs, width, height,
       codecs: { video: verified.video.codec_name, audio: verified.audio?.codec_name ?? null },
-      audio: info.audio ? { ...trackDetails(info.audio, info.timelineStartMs), source: 'original-mix', outputDurationMs: finalAudio } : { status: 'not-found' },
+      audio,
+      ...(prepared ? { subtitles: { mode: caption.mode, engine: caption.engine, detail: caption.detail, source: soundtrack.lyrics?.path } } : {}),
       clips: ordered.map(({ path, startMs, endMs, generatedMs }) => ({ path, startMs, endMs, generatedMs })),
       artifacts: packaged ? [{ kind: 'assembled-video', path: relative.split(path.sep).join('/') }] : [] };
     await writeJson(path.join(run, 'assembly.json'), report);

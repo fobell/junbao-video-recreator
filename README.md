@@ -7,6 +7,7 @@
 - **人物三视图（16:9）**。左栏正脸特写，只有这栏露脸。中栏正面身体，从颈根到鞋底，完整头部和下巴裁出画面。右栏为从后脑到鞋底的纯背面全身。三栏使用同一人物、服装和浅灰背景。明显换装时独立出图。
 - **场景与道具**。独立地点生成无人场景图，默认 16:9，可选 21:9。普通陈设保留在场景内。可复用的独立道具生成完整单品图，比例 1:1。
 - **视频分段**。超过 60 秒的视频先在本地切成 60 秒一段，尾段保留剩余时长。按顺序分析后统一合并人物、地点和道具。中英提示词从全片镜头表另行分段，默认每段最长 15 秒，可选 30 秒，优先在镜头切点分段。
+- **动作与剪辑**。交付带时间码的分镜板、精选关键帧和动作提示。可对指定镜头使用静音灰度深度参考。成片按确认的源切点剪辑。
 - **音频和字幕**。本地分析时提取可用的原音轨和内嵌字幕。默认还尝试拆分人声和伴奏、转录对白、读取画面字幕。各项结果以本地引擎和原片为准。
 
 ## 安装
@@ -36,17 +37,17 @@ npx skills add fobell/junbao-video-recreator --skill junbao-video-recreator
 
 API 也可从 `~/.config/junbao-video-recreator/credentials.env` 读取凭据。文件以 `KEY=value` 格式保存，在 POSIX 上设为 `0600`。同名环境变量优先。项目配置中只填凭据变量名。详细的上传、任务恢复和模型能力检查见 [外部生图服务说明](skills/junbao-video-recreator/references/providers.md)。
 
-运行结果 ZIP 包含已审核的 PNG、中英提示词、素材索引和缺项清单，以及可用的音频、字幕和本地合成成片。每件素材记录原片时间码和需要补画的部分。只向选定服务上传该素材所需的参考帧。未配置服务时仍可交付本地分析、提示词和已提取媒体，其余图片在 `missing.json` 里标明。
+运行结果 ZIP 包含已审核的 PNG、中英提示词、素材索引和缺项清单，以及准备好的分镜、动作参考、音轨、字幕和成片。每件素材记录原片时间码和需要补画的部分。只向选定服务上传本次使用的参考。未配置服务时仍可交付本地分析、提示词和已提取媒体，其余图片在 `missing.json` 里标明。
 
 ## 在 WorkBuddy 里做成片
 
-连接 LibTV MCP 后，可以在新对话中附上视频并发送「用 Junbao 拆解这条视频并在 LibTV 做成片，优先用 MAGI-2，保留原片混音」。
+连接 LibTV MCP 后，可以在新对话中附上视频并发送「用 Junbao 拆解这条视频并在 LibTV 做成片。先试分镜关键帧，保留完整原声，准备草稿并等我确认报价」。
 
-1. Junbao 本地拆片，默认自动识别画风、选必要资产并尝试提取音轨、字幕和画面文字。
-2. WorkBuddy 在 LibTV 建图片草稿，按本次实际报价生成**生图审批**。图片验收通过后，再建分段视频草稿并单独生成**生视频审批**。未知价格的节点可以保留为待审核草稿。
-3. 获批并验收后，按镜头顺序合成。可用 LibTV 时间线导出，或用本地 FFmpeg 拼接并保留原片混音。交付成片、素材、提示词和已知用量。中途恢复时沿用原运行目录和已有任务。
+1. Junbao 本地拆片，整理真实切点、动作顺序、素材和声音。确认动作使用分镜关键帧还是深度参考。声音可选完整原声、仅原人声、自传配乐、AI 配乐或静音。
+2. WorkBuddy 为图片和视频分别展示实际报价。选 AI 配乐时，先确认配乐报价并收录成品音轨，再确认视频。报价未知时保留待运行画布。
+3. 审核后按源镜头顺序合成。可用 LibTV 时间线导出，或用本地 FFmpeg 拼接。Junbao 将选定音轨及已核验歌词按时间码对齐，去掉已确认的抖音片尾区间。中途恢复时沿用原运行目录和任务记录。
 
-MAGI-2 的账号可用性、模型参数和积分以实际连接为准。 [WorkBuddy + LibTV 流程与命令](skills/junbao-video-recreator/references/workbuddy-libtv.md)
+参考图、深度和音频的组合取决于当前 LibTV 模型契约。MAGI-2、Seedance 2.5 和 Kling 4.0 均以账号实际能力和报价为准。已有 v0.2 任务可在原目录续跑。 [动作与音轨](skills/junbao-video-recreator/references/recreation.md) · [WorkBuddy + LibTV 流程](skills/junbao-video-recreator/references/workbuddy-libtv.md)
 
 ## English
 
@@ -55,6 +56,7 @@ Junbao turns one reference video into three-view character sheets, empty locatio
 - **Character sheet (16:9).** Three horizontal panels on pale gray. The left is a frontal face close-up and is the only panel with a face. The center shows the front body from the base of the neck to the soles, with the entire head and chin cropped out. The right shows the full rear view from the back of the head to the soles. Distinct costumes get their own sheets under the same character ID.
 - **Locations and props.** Empty locations use 16:9 by default or 21:9 when requested. Reusable props use isolated 1:1 views.
 - **Timing.** Videos longer than 60 seconds are cut locally into 60-second files with a shorter tail. The host reviews each file in order and merges the inventory. A separate, cut-aware timeline produces paired prompts in segments up to 15 or 30 seconds.
+- **Performance and editing.** Motion references include timestamped storyboards, keyframes, and action cues. Selected shots can use silent grayscale depth references. Assembly follows the confirmed source cut points.
 - **Audio and subtitles.** Local analysis extracts the available original audio and embedded subtitles. By default it also attempts vocal separation, speech transcription, and on-screen subtitle recognition with the available local engines.
 
 ### Install and run
@@ -75,11 +77,11 @@ Invoke `$junbao-video-recreator`, attach a video, and specify the configuration 
 
 Run `setup --init` to create a template at `~/.config/junbao-video-recreator/config.json`, then assign profiles to `character`, `location`, and `prop`. Select models and limits supported by your account. Connect the selected Higgsfield or LibTV MCP in your host, or set the relevant API key in the local environment. The default key names are `HF_API_KEY`, `LIBTV_ACCESS_KEY`, and `IMAGE_API_KEY`. The CLI also reads `~/.config/junbao-video-recreator/credentials.env` in `KEY=value` format with POSIX permissions `0600`. Existing environment variables take precedence. Rerun `setup` to check the configuration. [Example configuration](skills/junbao-video-recreator/references/config.example.json) · [Provider guide](skills/junbao-video-recreator/references/providers.md)
 
-Delivery includes approved PNGs, the paired prompt files, `manifest.json`, `missing.json`, and available audio, subtitles, and locally assembled video. With no connected image provider, the host can still deliver the local analysis, prompts, and extracted media. The asset index identifies areas inferred from limited source visibility.
+Delivery includes approved PNGs, paired prompts, `manifest.json`, `missing.json`, and available motion references, audio, subtitles, and assembled video. With no connected image provider, the host can still deliver the local analysis, prompts, and extracted media. The asset index identifies areas inferred from limited source visibility.
 
 ### Finished video in WorkBuddy
 
-Connect LibTV MCP, then attach a video and ask Junbao to recreate it as a finished film. Junbao analyzes the source locally, matches the observed style, and selects the assets required for the recreation. It preserves the original audio mix by default. WorkBuddy drafts LibTV image and video nodes, then asks for separate approvals based on the live price for each stage. MAGI-2 is preferred when the connected account exposes a compatible model. After review, export with the LibTV timeline or assemble locally with FFmpeg. [Workflow and commands](skills/junbao-video-recreator/references/workbuddy-libtv.md)
+Connect LibTV MCP, attach a video, and ask Junbao to prepare an editable recreation. Choose storyboard keyframes or depth references. Select the source mix, vocals, uploaded music, generated music, or silence. WorkBuddy quotes images and video separately, and quotes generated music before preparing video nodes that use it. Confirm the actual model, references, and price before running each stage. After review, Junbao aligns the chosen soundtrack and verified lyrics during assembly, using the kept source ranges. Existing v0.2 jobs resume from their original run directory. [Motion and audio](skills/junbao-video-recreator/references/recreation.md) · [Workflow and commands](skills/junbao-video-recreator/references/workbuddy-libtv.md)
 
 ## Development
 
