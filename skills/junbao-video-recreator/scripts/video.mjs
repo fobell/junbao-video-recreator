@@ -49,7 +49,7 @@ async function readJson(file) {
 async function readMetadata(input) {
   const info = JSON.parse(await run("ffprobe", [
     "-v", "error", "-select_streams", "V:0",
-    "-show_entries", "stream=width,height,duration:stream_side_data=rotation:format=duration", "-of", "json", input,
+    "-show_entries", "stream=width,height,duration,avg_frame_rate:stream_side_data=rotation:format=duration", "-of", "json", input,
   ]));
   const stream = info.streams?.[0];
   const duration = Number(stream?.duration);
@@ -59,7 +59,11 @@ async function readMetadata(input) {
   }
   const rotation = stream.side_data_list?.find((item) => Number.isFinite(item.rotation))?.rotation ?? 0;
   const turnedSideways = Math.abs(rotation % 180) === 90;
-  return { durationMs, width: turnedSideways ? stream.height : stream.width, height: turnedSideways ? stream.width : stream.height };
+  const [frames, seconds] = (stream.avg_frame_rate ?? '').split('/').map(Number);
+  const frameRate = frames / seconds;
+  return { durationMs, width: turnedSideways ? stream.height : stream.width,
+    height: turnedSideways ? stream.width : stream.height,
+    ...(Number.isFinite(frameRate) && frameRate > 0 ? { frameRate } : {}) };
 }
 
 async function initializeVideoState(input, runDir, sceneThreshold) {

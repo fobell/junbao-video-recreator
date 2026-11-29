@@ -216,23 +216,21 @@ function audioFilter(info, clips) {
   return [`${input},asplit=${clips.length}${sources}`, ...selections, `${concat}concat=n=${clips.length}:v=0:a=1[a]`].join(';');
 }
 
-const assemblyToleranceMs = Math.ceil(1_000 / videoRate) + 4;
-
-async function normalizeVideo(file, streamIndex, width, height, frameCount, speedFactor, output) {
-  const filters = [`setpts=${speedFactor.toFixed(8)}*(PTS-STARTPTS)`, `fps=${videoRate}`,
+async function normalizeVideo(file, streamIndex, width, height, frameCount, speedFactor, output, fps) {
+  const filters = [`setpts=${speedFactor.toFixed(8)}*(PTS-STARTPTS)`, `fps=${fps}`,
     `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
     `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`, 'setsar=1', 'format=yuv420p', 'tpad=stop_mode=clone:stop=2'];
   await ffmpeg(['-i', file, '-map', `0:${streamIndex}`, '-an', '-vf', filters.join(','),
     '-frames:v', String(frameCount), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', output]);
 }
 
-async function normalizeClips(ordered, width, height, staging) {
+async function normalizeClips(ordered, width, height, staging, fps) {
   const entries = [];
   for (const [index, clip] of ordered.entries()) {
     const name = `clip-${index + 1}.mp4`;
-    const targetMs = clip.frames * 1_000 / videoRate;
+    const targetMs = clip.frames * 1_000 / fps;
     const speedFactor = Math.max(1, targetMs / clip.generatedMs);
-    await normalizeVideo(clip.file, clip.generatedVideoIndex, width, height, clip.frames, speedFactor, path.join(staging, name));
+    await normalizeVideo(clip.file, clip.generatedVideoIndex, width, height, clip.frames, speedFactor, path.join(staging, name), fps);
     entries.push(`file '${name}'`);
   }
   const list = path.join(staging, 'clips.ffconcat');
@@ -282,7 +280,14 @@ export async function importTimelineVideo(options) {
   return composeVideo(options);
 }
 
-async function composeVideo({ input, runDir, clips, output, exportFile, soundtrack, python } = {}) {
+function streamRate(stream) {
+  const [numerator, denominator] = String(stream.avg_frame_rate).split('/').map(Number);
+  const rate = numerator / denominator;
+  return rate >= 12 && rate <= 120 ? Math.round(rate * 1000) / 1000 : null;
+}
+
+async function composeVideo({ input, runDir, clips, output, exportFile, soundtrack, python,
+  preserveSourceRate = false, reportPath = 'assembly.json' } = {}) {
   const source = await validateInput(input);
   const run = path.resolve(runDir);
   const destination = path.resolve(output ?? path.join(run, 'video', 'recreated.mp4'));
@@ -293,6 +298,8 @@ async function composeVideo({ input, runDir, clips, output, exportFile, soundtra
   if (!(info.width >= 2 && info.height >= 2)) throw new Error('The video does not have valid canvas dimensions.');
   const width = info.width - info.width % 2;
   const height = info.height - info.height % 2;
+  const fps = (preserveSourceRate ? streamRate(info.video) : null) ?? videoRate;
+  const assemblyToleranceMs = Math.ceil(1_000 / fps) + 4;
   const ordered = [];
   const original = await realpath(source);
   const outputFile = await realpath(destination).catch(error => {
@@ -314,7 +321,7 @@ async function composeVideo({ input, runDir, clips, output, exportFile, soundtra
     const generated = await probe(file);
     const durationMs = endMs - startMs;
     wantedMs += durationMs;
-    const cumulativeFrames = Math.round(wantedMs * videoRate / 1_000);
+    const cumulativeFrames = Math.round(wantedMs * fps / 1_000);
     const frames = cumulativeFrames - totalFrames;
     if (frames < 1) throw new Error('Each kept source range needs at least one output frame.');
     ordered.push({ path: clipPath, startMs, endMs, file, generatedMs: generated.durationMs, frames,
@@ -348,17 +355,18 @@ async function composeVideo({ input, runDir, clips, output, exportFile, soundtra
       copiedTimelineVideo = timelineInfo.timelineStartMs === 0 && millis(timelineInfo.format.start_time) === 0 &&
         stream.width === width && stream.height === height && stream.codec_name === 'h264' && stream.pix_fmt === 'yuv420p' &&
         (stream.sample_aspect_ratio === '1:1' || !stream.sample_aspect_ratio) &&
-        !stream.side_data_list?.some(({ rotation }) => rotation);
+        !stream.side_data_list?.some(({ rotation }) => rotation) &&
+        (!preserveSourceRate || streamRate(stream) === fps);
       if (copiedTimelineVideo) {
         videoInput = ['-i', timeline];
         videoMap = `0:${stream.index}`;
       } else {
         const normalized = path.join(staging, 'timeline.mp4');
-        await normalizeVideo(timeline, stream.index, width, height, totalFrames, 1, normalized);
+        await normalizeVideo(timeline, stream.index, width, height, totalFrames, 1, normalized, fps);
         videoInput = ['-i', normalized];
       }
     } else {
-      videoInput = await normalizeClips(ordered, width, height, staging);
+      videoInput = await normalizeClips(ordered, width, height, staging, fps);
     }
     const caption = await planCaptionMux({ captionFile: prepared?.captionFile, durationMs: wantedMs,
       width, height, staging, nextInput: hasAudio ? 2 : 1, videoMap, python });
@@ -400,13 +408,13 @@ async function composeVideo({ input, runDir, clips, output, exportFile, soundtra
     const report = { version: 1, sourceSha256, method: timeline ? 'libtv-timeline' : 'local-ffmpeg',
       ...(timelineInfo ? { timeline: { durationMs: timelineInfo.durationMs, videoStreamCopied: copiedTimelineVideo && caption.mode !== 'burned' } } : {}),
       path: packaged ? relative.split(path.sep).join('/') : null, output: destination,
-      durationMs: formatMs, targetDurationMs: wantedMs, width, height,
+      durationMs: formatMs, targetDurationMs: wantedMs, width, height, frameRate: streamRate(verified.video),
       codecs: { video: verified.video.codec_name, audio: verified.audio?.codec_name ?? null },
       audio,
       ...(prepared ? { subtitles: { mode: caption.mode, engine: caption.engine, detail: caption.detail, source: soundtrack.lyrics?.path } } : {}),
       clips: ordered.map(({ path, startMs, endMs, generatedMs }) => ({ path, startMs, endMs, generatedMs })),
       artifacts: packaged ? [{ kind: 'assembled-video', path: relative.split(path.sep).join('/') }] : [] };
-    await writeJson(path.join(run, 'assembly.json'), report);
+    await writeJson(localFile(run, reportPath), report);
     return report;
   } finally {
     await Promise.all([rm(staging, { recursive: true, force: true }), rm(outputStaging, { recursive: true, force: true })]);

@@ -5,10 +5,10 @@
 把一条参考视频整理成角色三视图、无人场景图、方形道具图和逐段中英提示词。人物、场景和道具在全片共用素材编号，提示词附参考图上传顺序和原片时间码。
 
 - **人物三视图（16:9）**。左栏正脸特写，只有这栏露脸。中栏正面身体，从颈根到鞋底，完整头部和下巴裁出画面。右栏为从后脑到鞋底的纯背面全身。三栏使用同一人物、服装和浅灰背景。明显换装时独立出图。
-- **场景与道具**。独立地点生成无人场景图，默认 16:9，可选 21:9。普通陈设保留在场景内。可复用的独立道具生成完整单品图，比例 1:1。
+- **场景与道具**。独立地点生成无人场景图，默认 16:9，可选 21:9。普通陈设保留在场景内。独立道具图为 1:1。一次性剧情焦点也可进入必需清单，并附镜头内准确的状态证据。
 - **视频分段**。超过 60 秒的视频先在本地切成 60 秒一段，尾段保留剩余时长。按顺序分析后统一合并人物、地点和道具。中英提示词从全片镜头表另行分段，默认每段最长 15 秒，可选 30 秒，优先在镜头切点分段。
-- **动作与剪辑**。交付带时间码的分镜板、精选关键帧和动作提示。可对指定镜头使用静音灰度深度参考。成片按确认的源切点剪辑。
-- **音频和字幕**。本地分析时提取可用的原音轨和内嵌字幕。默认还尝试拆分人声和伴奏、转录对白、读取画面字幕。各项结果以本地引擎和原片为准。
+- **动作与剪辑**。交付带时间码的分镜板、精选关键帧、逐镜头光影和表演描述。可对指定镜头使用静音灰度深度参考。成片按确认的源切点剪辑。
+- **对白和音频**。本地提取原声、内嵌字幕、可用人声、OCR 和 ASR。逐行核对说话人、时间、台词与动作。改写对白时按时间窗收录已确认的录音。根据实时模型能力选人声驱动或单独报价的口型后处理。
 
 ## 安装
 
@@ -32,7 +32,7 @@ npx skills add fobell/junbao-video-recreator --skill junbao-video-recreator
 | --- | --- |
 | `higgsfield-mcp` / `libtv-mcp` | 在宿主连接服务后使用账号授权，并选择 MCP 模型目录里的实际 ID。 |
 | `higgsfield-api` | 环境变量 `HF_API_KEY`，填写选定模型的文档 endpoint 及参考图参数。 |
-| `libtv-api` | 环境变量 `LIBTV_ACCESS_KEY`，走 LibTV Agent-IM。此接口的模型选择由服务处理。固定模型时使用 LibTV MCP。 |
+| `libtv-api` | 环境变量 `LIBTV_ACCESS_KEY`，用于恢复已有 Agent-IM 任务。新任务使用 LibTV MCP 或画布确认。 |
 | `images-edits` | 环境变量 `IMAGE_API_KEY`，填写兼容服务的 `baseUrl`、模型 ID 及支持的输出尺寸。 |
 
 API 也可从 `~/.config/junbao-video-recreator/credentials.env` 读取凭据。文件以 `KEY=value` 格式保存，在 POSIX 上设为 `0600`。同名环境变量优先。项目配置中只填凭据变量名。详细的上传、任务恢复和模型能力检查见 [外部生图服务说明](skills/junbao-video-recreator/references/providers.md)。
@@ -43,21 +43,21 @@ API 也可从 `~/.config/junbao-video-recreator/credentials.env` 读取凭据。
 
 连接 LibTV MCP 后，可以在新对话中附上视频并发送「用 Junbao 拆解这条视频并在 LibTV 做成片。先试分镜关键帧，保留完整原声，准备草稿并等我确认报价」。
 
-1. Junbao 本地拆片，整理真实切点、动作顺序、素材和声音。确认动作使用分镜关键帧还是深度参考。声音可选完整原声、仅原人声、自传配乐、AI 配乐或静音。
-2. WorkBuddy 为图片和视频分别展示实际报价。选 AI 配乐时，先确认配乐报价并收录成品音轨，再确认视频。报价未知时保留待运行画布。
-3. 审核后按源镜头顺序合成。可用 LibTV 时间线导出，或用本地 FFmpeg 拼接。Junbao 将选定音轨及已核验歌词按时间码对齐，去掉已确认的抖音片尾区间。中途恢复时沿用原运行目录和任务记录。
+1. Junbao 本地核对切点、镜头焦点和逐句表演。选择分镜或深度动作参考，以及完整原声、人声、上传配乐、AI 配乐或静音。台词若需要修改，在对应时间窗更新文本、动作和录音。
+2. WorkBuddy 先列图片清单，说明模型依据和费用，可任选几张试图。图片、AI 配乐、视频和可选口型后处理分别报价。对话内提交需要可核实的报价和余额，以及你对当前计划的明确确认。报价或余额未知时保留待运行画布，供你自行启动。
+3. 核对实际片段后可以先合成单段。全部就绪后按源镜头顺序合并，统一画幅及帧率，并恢复选定音轨和核验字幕。已提交的任务按原 ID 恢复，实扣和退款从可核实账单记录。
 
-参考图、深度和音频的组合取决于当前 LibTV 模型契约。MAGI-2、Seedance 2.5 和 Kling 4.0 均以账号实际能力和报价为准。已有 v0.2 任务可在原目录续跑。 [动作与音轨](skills/junbao-video-recreator/references/recreation.md) · [WorkBuddy + LibTV 流程](skills/junbao-video-recreator/references/workbuddy-libtv.md)
+参考图、首帧、深度、音频输入和指定演员驱动取决于当前 LibTV 模型契约。候选模型、参数、价格与应用理由随实际草稿核对。 [镜头、表演与报价工作流](skills/junbao-video-recreator/references/performance-workflow.md) · [动作与音轨](skills/junbao-video-recreator/references/recreation.md)
 
 ## English
 
 Junbao turns one reference video into three-view character sheets, empty location images, isolated prop images, and paired Chinese and English video prompts.
 
 - **Character sheet (16:9).** Three horizontal panels on pale gray. The left is a frontal face close-up and is the only panel with a face. The center shows the front body from the base of the neck to the soles, with the entire head and chin cropped out. The right shows the full rear view from the back of the head to the soles. Distinct costumes get their own sheets under the same character ID.
-- **Locations and props.** Empty locations use 16:9 by default or 21:9 when requested. Reusable props use isolated 1:1 views.
+- **Locations and props.** Empty locations use 16:9 by default or 21:9 when requested. Isolate props in 1:1 views, including one-off story-critical mechanisms supported by in-shot evidence.
 - **Timing.** Videos longer than 60 seconds are cut locally into 60-second files with a shorter tail. The host reviews each file in order and merges the inventory. A separate, cut-aware timeline produces paired prompts in segments up to 15 or 30 seconds.
-- **Performance and editing.** Motion references include timestamped storyboards, keyframes, and action cues. Selected shots can use silent grayscale depth references. Assembly follows the confirmed source cut points.
-- **Audio and subtitles.** Local analysis extracts the available original audio and embedded subtitles. By default it also attempts vocal separation, speech transcription, and on-screen subtitle recognition with the available local engines.
+- **Performance and editing.** Motion references include timestamped storyboards, keyframes, and action cues. Selected shots can use silent grayscale depth references. Prompts record lighting, camera, continuity, and checked dialogue and performance. Assembly follows the confirmed source cut points.
+- **Audio and subtitles.** Local extraction uses available audio, embedded captions, stem separation, speech transcription, and OCR. Review lines against their source evidence and pair rewritten lines with a timed recording and updated action. Choose speech-driven video or a separately priced lip-sync pass using the live provider contract.
 
 ### Install and run
 
@@ -81,7 +81,7 @@ Delivery includes approved PNGs, paired prompts, `manifest.json`, `missing.json`
 
 ### Finished video in WorkBuddy
 
-Connect LibTV MCP, attach a video, and ask Junbao to prepare an editable recreation. Choose storyboard keyframes or depth references. Select the source mix, vocals, uploaded music, generated music, or silence. WorkBuddy quotes images and video separately, and quotes generated music before preparing video nodes that use it. Confirm the actual model, references, and price before running each stage. After review, Junbao aligns the chosen soundtrack and verified lyrics during assembly, using the kept source ranges. Existing v0.2 jobs resume from their original run directory. [Motion and audio](skills/junbao-video-recreator/references/recreation.md) · [Workflow and commands](skills/junbao-video-recreator/references/workbuddy-libtv.md)
+Connect LibTV MCP, attach a video, and ask Junbao to prepare an editable recreation. Choose storyboard keyframes or depth references and the source mix, vocals, uploaded music, generated music, or silence. Review the image inventory, model rationales and quoted costs. Trial a chosen subset before extending the batch. Images, generated music, video and a lip-sync pass each have separate approvals. Missing pricing or balance leaves a draft on the canvas for the user to start. After visual review, Junbao can assemble a single decided segment or all approved segments with matched source timing, soundtrack and verified captions. Existing jobs resume by ID. [Shots, performance and budget](skills/junbao-video-recreator/references/performance-workflow.md) · [Motion and audio](skills/junbao-video-recreator/references/recreation.md)
 
 ## Development
 
@@ -90,12 +90,12 @@ node skills/junbao-video-recreator/scripts/cli.mjs doctor
 node --test
 ```
 
-External generation validation for this release:
+External generation validation
 
 | Route | Verified |
 | --- | --- |
-| Higgsfield MCP | Live lookup, quote, reference upload, and Seedream 5.0 Lite generation. An original synthetic 16:9 character sheet passed visual review and was packaged. |
-| LibTV MCP | Official workflow and local reservation, recovery, and review tests. A connected LibTV account is required for a live run. |
+| Higgsfield MCP | Prior live lookup, quote, reference upload, and Seedream 5.0 Lite image generation on a synthetic sheet. |
+| LibTV MCP | Local tests cover drafts, budget, typed references, reservation, recovery and review. Confirm live contract, balance, price and lip-sync behavior with the connected account. |
 | Higgsfield Key API, LibTV Key API, Images Edits API | Mocked requests and responses for upload, generation, and results. Live runs require the respective credentials. |
 
 Installation was tested in a clean project for Codex, Claude Code, and Cursor, and the release archive runs independently after extraction. A user confirmed WorkBuddy desktop import and the local environment check.

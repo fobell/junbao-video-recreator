@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, open, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { localFile, readJson, writeJson } from './core.mjs';
+import { assertId, atomicWrite, localFile, readJson, writeJson } from './core.mjs';
 
 export const soundtrackModes = ['original', 'vocals', 'custom', 'generated', 'none'];
 const lyricSources = new Set(['ocr', 'embedded', 'user']);
@@ -94,12 +94,12 @@ function parseCue(cue, durationMs) {
   return { startMs, endMs, text: text.split(/\r\n?|\n/u).map(line => line.trim()).filter(Boolean).join('\n'), source };
 }
 
-async function reviewedLyrics({ mode, lyricsFile, sourceRanges, sourceDuration, staging }) {
+async function reviewedLyrics({ mode, lyricsFile, reviewedCues, sourceRanges, sourceDuration, staging }) {
   if (!['original', 'vocals'].includes(mode)) return { status: 'disabled', sourceCues: [], cues: [] };
-  if (!lyricsFile) return { status: 'unreviewed', sourceCues: [], cues: [] };
-  const data = await readJson(path.resolve(lyricsFile));
-  if (!Array.isArray(data?.cues)) throw new Error('Reviewed lyrics JSON needs a cues array.');
-  const sourceCues = data.cues.map(cue => parseCue(cue, sourceDuration)).sort((a, b) => a.startMs - b.startMs);
+  const input = reviewedCues ?? (lyricsFile ? (await readJson(path.resolve(lyricsFile)))?.cues : undefined);
+  if (!lyricsFile && input === undefined) return { status: 'unreviewed', sourceCues: [], cues: [] };
+  if (!Array.isArray(input)) throw new Error('Reviewed lyrics JSON needs a cues array.');
+  const sourceCues = input.map(cue => parseCue(cue, sourceDuration)).sort((a, b) => a.startMs - b.startMs);
   const keptCues = new Set();
   const cues = [];
   let offset = 0;
@@ -140,7 +140,7 @@ export async function loadSoundtrackForAssembly(run, soundtrack, sourceSha256, s
 }
 
 /** Create copies aligned to the kept edit without publishing the raw extraction. */
-export async function prepareSoundtrack({ runDir, mode, audioFile, lyricsFile } = {}) {
+export async function prepareSoundtrack({ runDir, mode, audioFile, lyricsFile, reviewedCues, editedSpeech } = {}) {
   if (!soundtrackModes.includes(mode)) throw new Error('Choose original, vocals, custom, generated, or none.');
   const externalMusic = mode === 'custom' || mode === 'generated';
   if ((mode === 'custom' && !audioFile) || (!externalMusic && audioFile)) {
@@ -190,7 +190,10 @@ export async function prepareSoundtrack({ runDir, mode, audioFile, lyricsFile } 
       ? await clean('clean-vocals', media.stems.vocals, 'vocals.wav') : { status: media.stems.status };
     if (mode === 'original') selectedAudio = original;
     if (mode === 'vocals') selectedAudio = vocals;
-    const { filename, ...review } = await reviewedLyrics({ mode, lyricsFile, sourceRanges, sourceDuration: catalog.durationMs, staging });
+    if (mode === 'original' && editedSpeech?.mix) selectedAudio = await clean('edited-mix', editedSpeech.mix, 'edited-mix.m4a', 0);
+    if (mode === 'vocals' && editedSpeech?.vocals) selectedAudio = await clean('edited-vocals', editedSpeech.vocals, 'edited-vocals.wav', 0);
+    const { filename, ...review } = await reviewedLyrics({ mode, lyricsFile, reviewedCues,
+      sourceRanges, sourceDuration: catalog.durationMs, staging });
     const lyrics = filename ? { ...review, path: stageArtifact('reviewed-lyrics', filename) } : review;
     const report = { version: 1, status: mode === 'generated' && !audioFile ? 'pending-music' : 'ready',
       mode, sourceSha256: media.sourceSha256, sourceRanges, durationMs, original, vocals, selectedAudio, lyrics, artifacts };
@@ -201,5 +204,50 @@ export async function prepareSoundtrack({ runDir, mode, audioFile, lyricsFile } 
     await handle.close();
     await rm(lock, { force: true });
     if (staging) await rm(staging, { recursive: true, force: true });
+  }
+}
+
+/** Reuse the exact selected mix for a locally assembled subsection, including edited dialogue. */
+export async function sliceSoundtrack(run, soundtrack, clips, id, sourceDuration) {
+  const sourceRanges = soundtrackRanges(clips, sourceDuration);
+  const durationMs = sourceRanges.reduce((sum, range) => sum + range.endMs - range.startMs, 0);
+  const master = await loadSoundtrackForAssembly(run, soundtrack, soundtrack.sourceSha256,
+    soundtrack.sourceRanges, soundtrack.durationMs);
+  const byOutput = [];
+  let offset = 0;
+  for (const range of soundtrack.sourceRanges) {
+    for (const part of sourceRanges) {
+      const start = Math.max(range.startMs, part.startMs);
+      const end = Math.min(range.endMs, part.endMs);
+      if (end > start) byOutput.push({ startMs: offset + start - range.startMs, endMs: offset + end - range.startMs });
+    }
+    offset += range.endMs - range.startMs;
+  }
+  if (byOutput.reduce((sum, range) => sum + range.endMs - range.startMs, 0) !== durationMs) {
+    throw new Error('The section extends outside the prepared soundtrack.');
+  }
+  const prefix = 'soundtrack/sections/' + assertId(id);
+  const staging = await mkdtemp(path.join(run, '.soundtrack-section-'));
+  const artifacts = [];
+  try {
+    const publish = async (kind, name) => {
+      const relative = prefix + '/' + name;
+      await atomicWrite(localFile(run, relative), await readFile(path.join(staging, name)));
+      artifacts.push({ kind, path: relative });
+      return relative;
+    };
+    let selectedAudio = null;
+    if (master.audioFile) {
+      const name = 'mix.m4a';
+      selectedAudio = await trimAudio({ input: master.audioFile, output: path.join(staging, name),
+        ranges: byOutput, durationMs, sourceBased: false });
+      selectedAudio.path = await publish('section-soundtrack', name);
+    }
+    const { filename, ...review } = await reviewedLyrics({ mode: soundtrack.mode, reviewedCues: soundtrack.lyrics?.sourceCues,
+      sourceRanges, sourceDuration, staging });
+    const lyrics = filename ? { ...review, path: await publish('section-subtitles', filename) } : review;
+    return { ...soundtrack, durationMs, sourceRanges, selectedAudio, lyrics, artifacts };
+  } finally {
+    await rm(staging, { recursive: true, force: true });
   }
 }

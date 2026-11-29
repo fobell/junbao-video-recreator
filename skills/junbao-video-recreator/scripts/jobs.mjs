@@ -234,7 +234,7 @@ export async function loadEnv() {
   return env;
 }
 
-async function generateOne(run, asset, name, profile, provider) {
+async function generateOne(run, asset, name, profile, provider, authorize) {
   return locked(run, asset.id, async () => {
     let job = await readJob(run, asset.id);
     const request = assetRequest(run, asset);
@@ -251,7 +251,9 @@ async function generateOne(run, asset, name, profile, provider) {
       return job;
     }
 
-    const submission = { ...newJob(run, asset, name, profile.type), configuredModel: profile.model };
+    const binding = authorize ? await authorize(job) : null;
+    const submission = { ...newJob(run, asset, name, profile.type), configuredModel: profile.model,
+      ...(binding ? { binding } : {}) };
     const remoteRequest = { ...request, idempotencyKey: submission.idempotencyKey };
     await provider.preflight?.(remoteRequest);
     job = submission;
@@ -273,11 +275,11 @@ async function generateOne(run, asset, name, profile, provider) {
   });
 }
 
-export async function generateAsset(run, asset, name, profile, provider) {
+export async function generateAsset(run, asset, name, profile, provider, { authorize } = {}) {
   if (asset.selected === false || asset.needsReview || asset.needsReference) {
     throw new Error('Select the asset and resolve its source evidence before generation.');
   }
-  if (profile.type !== 'libtv-api') return generateOne(run, asset, name, profile, provider);
+  if (profile.type !== 'libtv-api') return generateOne(run, asset, name, profile, provider, authorize);
   return locked(run, 'libtv-session', async () => {
     const files = await readdir(path.join(run, 'jobs'));
     for (const file of files.filter(value => value.endsWith('.json'))) {
@@ -286,7 +288,7 @@ export async function generateAsset(run, asset, name, profile, provider) {
         return { assetId: asset.id, state: 'waiting-for-libtv-session', blockedBy: job.assetId };
       }
     }
-    return generateOne(run, asset, name, profile, provider);
+    return generateOne(run, asset, name, profile, provider, authorize);
   }, 'transport');
 }
 

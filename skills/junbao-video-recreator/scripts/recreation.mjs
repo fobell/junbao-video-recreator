@@ -8,6 +8,8 @@ import { loadCatalog, localFile, readJson, readOptionalJson, writeJson } from '.
 import { prepareMotion } from './motion.mjs';
 import { prepareSoundtrack, soundtrackModes } from './soundtrack.mjs';
 import { readMusicJob } from './production.mjs';
+import { buildPerformance, loadPerformance, performanceForUnit } from './performance.mjs';
+import { prepareDialogueAudio, prepareSpeechReference } from './speech.mjs';
 
 const exec = promisify(execFile);
 const manifestFile = run => path.join(run, 'recreation.json');
@@ -108,6 +110,9 @@ export async function prepareRecreation(run, input, options) {
   if (options.motionMode !== 'depth' && (options.depthFile || options.depthShots?.length || options.depthStartMs)) {
     throw new Error('Depth inputs need --motion depth.');
   }
+  if (options.syncPolicy && !['driven', 'post', 'approximate'].includes(options.syncPolicy)) {
+    throw new Error('Choose driven, post, or approximate lip sync.');
+  }
   const sourceSha256 = await verifySource(run, input);
   const catalog = await loadCatalog(run);
   const { units, durationMs } = await generationUnits(run);
@@ -123,8 +128,20 @@ export async function prepareRecreation(run, input, options) {
     throw new Error('An approved music task already owns this brief and duration. Reuse its soundtrack or switch to a local audio file.');
   }
   const musicFile = musicJob?.state === 'ready' ? localFile(run, musicJob.file) : undefined;
+  const performance = options.lyricsOnly ? null : await loadPerformance(run) ?? await buildPerformance({ runDir: run });
+  if (performance?.audioEdits?.length && !['original', 'vocals'].includes(options.audioMode)) {
+    throw new Error('Choose original or vocals when the approved edited dialogue should be heard in the final video.');
+  }
+  const speech = await prepareDialogueAudio(run, performance, options.audioMode);
+  const defaultCaptions = (performance?.lines ?? []).filter(line => line.captionVerified &&
+      ['confirmed', 'edited'].includes(line.review))
+    .map(line => ({ startMs: line.startMs, endMs: line.endMs,
+      text: [line.text.zh, line.text.en].filter(Boolean).join('\n') || Object.values(line.text).filter(Boolean).join('\n'),
+      source: 'user' }));
   const soundtrack = await prepareSoundtrack({
-    runDir: run, mode: options.audioMode, audioFile: options.audioFile ?? musicFile, lyricsFile: options.lyricsFile
+    runDir: run, mode: options.audioMode, audioFile: options.audioFile ?? musicFile, lyricsFile: options.lyricsFile,
+    reviewedCues: performance?.audioEdits?.length || (!options.lyricsFile && defaultCaptions.length) ? defaultCaptions : undefined,
+    editedSpeech: speech
   });
   if (soundtrack.sourceSha256 !== sourceSha256) throw new Error('Extract media from the source used by this run.');
   const actions = options.actionCues ? await readJson(options.actionCues) : [];
@@ -151,6 +168,13 @@ export async function prepareRecreation(run, input, options) {
     unit.lyrics = (soundtrack.lyrics?.sourceCues ?? [])
       .filter(cue => cue.endMs > unit.startMs && cue.startMs < unit.endMs)
       .map(cue => ({ ...cue, startMs: Math.max(cue.startMs, unit.startMs), endMs: Math.min(cue.endMs, unit.endMs) }));
+    unit.dialogue = performance ? performanceForUnit(performance, unit) : [];
+    unit.assets = [...new Set([...unit.assets, ...unit.dialogue.map(line => line.speakerId).filter(Boolean)])];
+    const speechReference = await prepareSpeechReference(run, unit, speech);
+    if (speechReference) {
+      unit.speechReference = speechReference;
+      artifacts.push({ kind: 'dialogue-audio-reference', path: speechReference.path });
+    }
     if (soundtrack.selectedAudio?.path) {
       unit.audioReference = await audioReference(run, unit, soundtrack.selectedAudio);
       artifacts.push({ kind: 'timing-audio', path: unit.audioReference.path });
@@ -161,9 +185,12 @@ export async function prepareRecreation(run, input, options) {
   const activeMedia = await Promise.all([soundtrack.selectedAudio?.path, soundtrack.lyrics?.path]
     .map(relative => relative ? fileHash(localFile(run, relative)) : null));
   const inputs = { 'soundtrack.json': digest(soundtrack), 'motion.json': digest(motion) };
-  const revision = digest({ analysis: startHash, status, inputs, units, activeMedia });
+  if (performance) inputs['performance.json'] = digest(performance);
+  const syncPolicy = options.syncPolicy ?? 'driven';
+  const revision = digest({ analysis: startHash, status, inputs, units, activeMedia, syncPolicy });
   const report = {
-    version: 1, status, sourceSha256, durationMs, analysisHash: startHash, revision, inputs, units,
+    version: 1, workflowVersion: 4, status, sourceSha256, durationMs, analysisHash: startHash, revision, inputs, units, syncPolicy,
+    dialogueStatus: performance?.status ?? 'none',
     soundtrack: { mode: soundtrack.mode, lyrics: soundtrack.lyrics?.path ?? null, selectedAudio: soundtrack.selectedAudio?.path ?? null },
     ...(music ? { music } : {}), ...(music && briefSource ? { musicBriefSource: briefSource } : {}), artifacts
   };

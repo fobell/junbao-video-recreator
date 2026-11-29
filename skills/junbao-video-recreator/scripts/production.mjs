@@ -5,22 +5,30 @@ import { copyFile, mkdir, open, readdir, realpath, rename, rm, stat } from 'node
 import path from 'node:path';
 import { assetRequest, assertId, loadCatalog, localFile, readJson, readOptionalJson, renderPrompt, timecode, writeJson } from './core.mjs';
 import { approvedFiles, readJob } from './jobs.mjs';
+import {
+  budgetData, credits, difference, modelNeeds, modelSelectionData, quoteData, quoteIsCurrent,
+  remainingBudget, requireChatBudget, requiredCapabilities, settlementData, sumCredits
+} from './budget.mjs';
 
-const stages = ['images', 'videos', 'music'];
+export { credits } from './budget.mjs';
+
+const stages = ['images', 'videos', 'music', 'lipsync'];
 const stableHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const running = ['submitting', 'submitted'];
 const base = run => path.join(run, 'production');
 const planFolder = (run, stage) => path.join(base(run), stageName(stage), 'plans');
 const activeFile = (run, stage) => path.join(base(run), stageName(stage), 'active.json');
-const mediaJobFile = (run, stage, id) => path.join(base(run), stage === 'music' ? 'music-jobs' : 'video-jobs', assertId(id) + '.json');
+const mediaJobFolders = { videos: 'video-jobs', music: 'music-jobs', lipsync: 'lipsync-jobs' };
+const mediaJobFile = (run, stage, id) => path.join(base(run), mediaJobFolders[stage], assertId(id) + '.json');
 const readVideoJob = (run, id) => readOptionalJson(mediaJobFile(run, 'videos', id));
+const readLipSyncJob = (run, id) => readOptionalJson(mediaJobFile(run, 'lipsync', id));
 export const readMusicJob = (run, id = 'bgm') => readOptionalJson(mediaJobFile(run, 'music', id));
 const receiptFile = (run, digest) => path.join(base(run), 'approvals', assertId(digest) + '.json');
 const awaitingAttempt = job => job?.state === 'retry' ? 'retry:' + job.idempotencyKey : 'initial';
 const availableForPlan = job => !job || job.state === 'retry';
 
 function stageName(stage) {
-  if (!stages.includes(stage)) throw new Error('Choose images, videos or music for --stage.');
+  if (!stages.includes(stage)) throw new Error('Choose images, videos, music or lipsync for --stage.');
   return stage;
 }
 
@@ -40,28 +48,6 @@ function canonicalSettings(value) {
   return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalSettings(value[key])]));
 }
 
-export function credits(value) {
-  if (typeof value === 'string' && !/^\d+(?:\.\d{1,6})?$/.test(value)) throw new Error('Expected nonnegative credits.');
-  const n = Number(value);
-  if ((typeof value !== 'number' && typeof value !== 'string') || !Number.isFinite(n) || n < 0 || n > 1e9 ||
-    n !== Number(n.toFixed(6))) throw new Error('Expected nonnegative credits with at most six decimal places.');
-  return n;
-}
-
-const sumCredits = values => Number(values.reduce((a, b) => a + b, 0).toFixed(6));
-const quoteIsCurrent = quote => quote && (!quote.expiresAt || Date.parse(quote.expiresAt) > Date.now());
-
-function quoteData(quote) {
-  if (quote == null) return null;
-  if (!['libtv-mcp', 'libtv-canvas'].includes(quote.source) ||
-    typeof quote.reference !== 'string' || !quote.reference.trim() || quote.reference.length > 240) {
-    throw new Error('Each quote must cite the current LibTV quote or canvas price.');
-  }
-  if (quote.expiresAt && !Number.isFinite(Date.parse(quote.expiresAt))) throw new Error('Invalid quote expiry.');
-  return { credits: credits(quote.credits), unit: 'libtv_credits', source: quote.source,
-    reference: quote.reference, ...(quote.expiresAt ? { expiresAt: quote.expiresAt } : {}) };
-}
-
 function aspect(width, height) {
   let a = width;
   let b = height;
@@ -69,8 +55,8 @@ function aspect(width, height) {
   return width / a + ':' + height / a;
 }
 
-function promptBody(catalog, segment, ready, language) {
-  const contents = renderPrompt(catalog, segment, ready, language);
+function promptBody(catalog, segment, ready, language, professional) {
+  const contents = renderPrompt(catalog, segment, ready, language, { professional });
   const heading = language === 'zh' ? '## 生成提示词' : '## Generation prompt';
   const position = contents.indexOf(heading + '\n');
   return position === -1 ? contents : contents.slice(position + heading.length).trim();
@@ -141,7 +127,16 @@ function depthAnchorFrames(unit, frames) {
   return [first, anchor, last];
 }
 
-function motionChoices(run, unit) {
+function appendStartFrame(run, unit, choices, frames, enabled) {
+  const start = frames.find(frame => frame.atMs === unit.startMs);
+  if (!enabled || !start) return choices;
+  const reference = { ...typedReference(run, start, 'keyframe'), role: 'start-frame' };
+  return choices.flatMap(choice => choice.references.some(item => item.id === start.id)
+    ? [{ ...choice, references: choice.references.map(item => item.id === start.id ? reference : item) }]
+    : [choice, { id: choice.id + '-start', references: [reference, ...choice.references] }]);
+}
+
+function motionChoices(run, unit, enableStartFrame = false) {
   const frames = (unit.motion?.keyframes ?? []).filter(frame => withinUnit(unit, frame.atMs))
     .toSorted((a, b) => a.atMs - b.atMs);
   if (unit.motion?.mode === 'depth') {
@@ -153,7 +148,7 @@ function motionChoices(run, unit) {
       choices.push({ id: 'depth-keyframes', references: [depth,
         ...depthAnchorFrames(unit, frames).map(frame => typedReference(run, frame, 'keyframe'))] });
     }
-    return choices;
+    return appendStartFrame(run, unit, choices, frames, enableStartFrame);
   }
   if (unit.motion?.mode !== 'storyboard') return [];
   const choices = [];
@@ -161,10 +156,50 @@ function motionChoices(run, unit) {
   if (frames.length) {
     choices.push({ id: 'keyframes', references: frames.map(frame => typedReference(run, frame, 'keyframe')) });
   }
-  return choices;
+  return appendStartFrame(run, unit, choices, frames, enableStartFrame);
 }
 
-function unitPrompt(catalog, unit, ready, language, soundtrack, motion, audio) {
+function verifiedSpeakers(unit) {
+  return (unit.dialogue ?? []).filter(line => line.review !== 'candidate' && line.speechVerified === true &&
+    line.speakerId && line.speakerStatus === 'confirmed' && line.visible !== false);
+}
+
+function dialoguePolicy(recreation, unit) {
+  if (recreation?.workflowVersion !== 4) return { status: 'legacy' };
+  if ((unit.dialogue ?? []).some(line => line.review === 'candidate' || (line.speechVerified === true &&
+    line.visible !== false && (!line.speakerId || line.speakerStatus !== 'confirmed')))) return { status: 'needs-review' };
+  const lines = verifiedSpeakers(unit);
+  if (!lines.length) return { status: 'none' };
+  const status = recreation.syncPolicy ?? 'driven';
+  if (!['driven', 'post', 'approximate'].includes(status)) throw new Error('Invalid dialogue synchronization policy.');
+  if (status !== 'approximate' && !['separated-vocals', 'edited-vocals'].includes(unit.speechReference?.kind)) {
+    return { status: 'missing-speech' };
+  }
+  return { status, lines };
+}
+
+function dialoguePrompt(catalog, unit, language) {
+  const zh = language === 'zh';
+  const assets = new Map(catalog.assets.map(asset => [asset.id, asset]));
+  const result = [];
+  for (const line of unit.dialogue ?? []) {
+    if (line.review === 'candidate') continue;
+    const wording = line.text?.[line.spokenLanguage] ?? line.text?.[language] ?? line.text?.zh ?? line.text?.en;
+    const speaker = assets.get(line.speakerId)?.name?.[language] ?? line.speakerId ?? (zh ? '说话人待定位' : 'Speaker to locate');
+    const label = zh ? '台词与表演' : 'Dialogue and performance';
+    const code = timecode(line.startMs - unit.startMs) + '–' + timecode(line.endMs - unit.startMs);
+    result.push(label + ' ' + code + ' · ' + speaker + (wording ? ' · ' + wording : ''));
+    const labels = { action: ['动作', 'Action'], expression: ['表情', 'Expression'], gaze: ['视线', 'Gaze'],
+      mouth: ['口型', 'Mouth'], emotion: ['情绪', 'Emotion'] };
+    for (const [key, names] of Object.entries(labels)) {
+      const text = line.performance?.[key]?.[language];
+      if (text) result.push(names[zh ? 0 : 1] + ' · ' + text);
+    }
+  }
+  return result;
+}
+
+function unitPrompt(catalog, unit, ready, language, soundtrack, motion, audio, professional, policy) {
   const zh = language === 'zh';
   const motionGuides = {
     storyboard: zh
@@ -184,14 +219,17 @@ function unitPrompt(catalog, unit, ready, language, soundtrack, motion, audio) {
   const visualUnit = soundtrack && !originalPerformance
     ? { ...unit, shots: unit.shots.map(({ audio: sourceAudio, ...shot }) => shot) }
     : unit;
-  const lines = [promptBody(catalog, visualUnit, ready, language), ''];
+  const lines = [promptBody(catalog, visualUnit, ready, language, professional), ''];
   if (unit.transition === 'cut') {
     lines.push(zh ? '从原片硬切后的新场景直接开始，首帧即进入该场景。'
       : 'Begin directly in the new scene immediately after the source hard cut.');
   }
-  if (motionGuides[motion.id]) lines.push(motionGuides[motion.id]);
+  const guide = motionGuides[motion.id?.replace(/-start$/, '')];
+  if (guide) lines.push(guide);
   for (const reference of motion.references) {
-    lines.push((zh ? '动作参考' : 'Motion reference') + ' ' + reference.id +
+    const label = reference.role === 'start-frame' ? (zh ? '首帧构图锁定' : 'Start-frame composition lock')
+      : (zh ? '动作参考' : 'Motion reference');
+    lines.push(label + ' ' + reference.id +
       (reference.atMs === undefined ? '' : ' @ ' + timecode(reference.atMs - unit.startMs)));
   }
   for (const event of unit.motion?.events ?? []) {
@@ -206,7 +244,20 @@ function unitPrompt(catalog, unit, ready, language, soundtrack, motion, audio) {
         : 'Possible accent in the original mix. Use as a cue for the action rhythm.'));
     }
   }
-  if (audio) {
+  if (policy?.status === 'driven' && audio) {
+    lines.push(zh
+      ? '只用独立台词音频 ' + audio.id + ' 驱动已标注说话人的口型。按原时间开口与闭口，锁定其他人物的动作和表情。'
+      : 'Drive the specified speakers’ articulation from isolated dialogue ' + audio.id +
+        '. Match onset and closure while preserving other characters’ actions and expressions.');
+  } else if (policy?.status === 'post') {
+    lines.push(zh
+      ? '输出静音表演底片。保留演员脸部与对应面部朝向，后续仅驱动指定人物口型。'
+      : 'Render the silent performance base. Keep each specified speaker’s face and head angle intact for the later mouth pass.');
+  } else if (policy?.status === 'approximate') {
+    lines.push(zh
+      ? '以台词时间安排表情和手势，口型仅作近似表演。'
+      : 'Time expressions and gestures to the dialogue cues. Mouth movement will be approximate.');
+  } else if (audio) {
     lines.push(zh
       ? '根据音频参考 ' + audio.id + ' 对齐节拍和乐句。' +
         (originalPerformance ? '可辨认的人声口型沿用原片时序。' : '') + '成片声音来自选定的音轨。'
@@ -231,7 +282,7 @@ function unitPrompt(catalog, unit, ready, language, soundtrack, motion, audio) {
   return lines.join('\n');
 }
 
-export function renderRecreationPrompt(catalog, unit, ready, language, { soundtrack, outputAspect } = {}) {
+export function renderRecreationPrompt(catalog, unit, ready, language, { soundtrack, outputAspect, workflowVersion } = {}) {
   const mode = unit.motion?.mode;
   const reference = mode === 'depth' ? unit.motion.depth : unit.motion?.board;
   const frames = unit.motion?.keyframes ?? [];
@@ -239,7 +290,8 @@ export function renderRecreationPrompt(catalog, unit, ready, language, { soundtr
     references: reference?.path ? [reference] : frames };
   const [width, height] = outputAspect?.split(':').map(Number) ?? [];
   const outputCatalog = width && height ? { ...catalog, width, height } : catalog;
-  return unitPrompt(outputCatalog, unit, ready, language, soundtrack, motion, null);
+  return unitPrompt(outputCatalog, unit, ready, language, soundtrack, motion, null,
+    workflowVersion === 4 ? true : undefined);
 }
 
 async function videoItem(run, catalog, segment, recreation, ready, fingerprints) {
@@ -250,41 +302,85 @@ async function videoItem(run, catalog, segment, recreation, ready, fingerprints)
   if (typeof ratio !== 'string' || !/^[1-9]\d{0,4}:[1-9]\d{0,4}$/.test(ratio)) {
     throw new Error('The recreation requires a valid output aspect ratio.');
   }
-  const item = { id: segment.id, type: 'video', preferredModel: 'MAGI-2', aspectRatio: ratio,
+  const item = { id: segment.id, type: 'video', aspectRatio: ratio,
     durationMs: sourceRange.endMs - sourceRange.startMs, sourceRange };
   if (!recreation) {
     const prompt = { zh: promptBody(catalog, segment, ready, 'zh'), en: promptBody(catalog, segment, ready, 'en') };
     const hashes = await referenceHashes(references, fingerprints);
-    return { ...item, requestHash: stableHash({ sourceRange, prompt, hashes, ratio }), prompt, references };
+    return { ...item, preferredModel: 'MAGI-2', requestHash: stableHash({ sourceRange, prompt, hashes, ratio }), prompt, references,
+      modelNeeds: modelNeeds('videos', 'video', references) };
   }
   const [width, height] = ratio.split(':').map(Number);
   const outputCatalog = ratio === sourceRatio ? catalog : { ...catalog, width, height };
   const assets = references.map(reference => ({ ...reference, kind: 'asset-image' }));
+  const dialogue = dialoguePolicy(recreation, segment);
+  if (['needs-review', 'missing-speech'].includes(dialogue.status)) return null;
   const timingAudio = segment.audioReference && recreation.soundtrack?.mode !== 'none'
     ? typedReference(run, segment.audioReference, 'timing-audio') : null;
+  const isolatedSpeech = dialogue.status === 'driven'
+    ? typedReference(run, segment.speechReference, 'dialogue-audio') : null;
+  const tracks = isolatedSpeech ? [isolatedSpeech]
+    : ['post', 'approximate'].includes(dialogue.status) || !timingAudio ? [null] : [null, timingAudio];
   const variants = [];
-  for (const motion of motionChoices(run, segment)) {
-    for (const audio of timingAudio ? [null, timingAudio] : [null]) {
-      const id = motion.id + (audio ? '-audio' : '');
+  const professional = recreation.workflowVersion === 4 || catalog.workflowVersion === 4;
+  for (const motion of motionChoices(run, segment, professional)) {
+    for (const audio of tracks) {
+      const id = motion.id + (isolatedSpeech ? '-speech' : audio ? '-audio' : '');
       const variantReferences = [...assets, ...motion.references, ...(audio ? [audio] : [])];
       if (new Set(variantReferences.map(reference => reference.id)).size !== variantReferences.length) {
         throw new Error('Reference IDs must be unique within a video item.');
       }
       const prompt = {
-        zh: unitPrompt(outputCatalog, segment, ready, 'zh', recreation.soundtrack, motion, audio),
-        en: unitPrompt(outputCatalog, segment, ready, 'en', recreation.soundtrack, motion, audio)
+        zh: unitPrompt(outputCatalog, segment, ready, 'zh', recreation.soundtrack, motion, audio, professional, dialogue),
+        en: unitPrompt(outputCatalog, segment, ready, 'en', recreation.soundtrack, motion, audio, professional, dialogue)
       };
       const hashes = await referenceHashes(variantReferences, fingerprints);
       const types = variantReferences.map(({ kind, atMs }) => [kind, atMs ?? null]);
-      const audioSync = audio ? 'audio-reference' : recreation.soundtrack?.mode === 'none' ? 'silent' : 'approximate';
+      const audioSync = { driven: 'dialogue-driven', post: 'post-required', approximate: 'approximate' }[dialogue.status] ??
+        (audio ? 'audio-reference' : recreation.soundtrack?.mode === 'none' ? 'silent' : 'approximate');
       const requestHash = stableHash({ id, sourceRange, prompt, hashes, ratio, types, audioSync,
         soundtrackMode: recreation.soundtrack?.mode ?? null });
-      variants.push({ id, prompt, references: variantReferences, audioSync, requestHash });
+      const needs = modelNeeds('videos', 'video', variantReferences, Boolean(dialogue.lines?.length));
+      if (isolatedSpeech) needs.required.push('mouth-sync');
+      variants.push({ id, prompt, references: variantReferences, audioSync, requestHash, modelNeeds: needs });
     }
   }
   if (!variants.length) return null;
   const { id: referenceVariant, ...recipe } = variants[0];
   return { ...item, ...recipe, referenceVariant, variants };
+}
+
+async function lipSyncItem(run, catalog, segment, recreation, ready, fingerprints) {
+  const policy = dialoguePolicy(recreation, segment);
+  if (policy.status !== 'post') return null;
+  const baseJob = await readVideoJob(run, segment.id);
+  if (baseJob?.state !== 'ready' || !baseJob.lipSyncBase || baseJob.binding?.audioSync !== 'post-required') return null;
+  const video = await videoItem(run, catalog, segment, recreation, ready, fingerprints);
+  const recipe = selectedRecipe(video, baseJob.binding.referenceVariant);
+  if (!recipe || recipe.requestHash !== baseJob.binding.requestHash) return null;
+  const geometry = baseJob.lipSyncBase;
+  const references = [
+    { id: segment.id + '-base-clip', file: localFile(run, geometry.file), kind: 'sync-video' },
+    typedReference(run, segment.speechReference, 'dialogue-audio')
+  ];
+  const prompt = {
+    zh: ['保留底片所有构图、镜头运动、角色造型和表演。只让标注说话人的口型匹配独立台词音轨，保持原时长和分辨率。',
+      ...dialoguePrompt(catalog, segment, 'zh')].join('\n'),
+    en: ['Preserve the base clip’s framing, camera motion, character design, and performance. Drive only the specified mouths from the isolated dialogue while keeping the original duration and resolution.',
+      ...dialoguePrompt(catalog, segment, 'en')].join('\n')
+  };
+  const hashes = await referenceHashes(references, fingerprints);
+  const baseGeometry = { width: geometry.width, height: geometry.height, durationMs: geometry.durationMs };
+  return { id: segment.id, type: 'lipsync', sourceRange: video.sourceRange,
+    aspectRatio: aspect(geometry.width, geometry.height), durationMs: geometry.durationMs,
+    baseGeometry, prompt, references, modelNeeds: modelNeeds('lipsync', 'lipsync', references),
+    requestHash: stableHash({ sourceRange: video.sourceRange, baseGeometry, hashes, prompt, baseRecipe: recipe.requestHash }) };
+}
+
+function nonReadyDialogue(policy) {
+  if (policy.status === 'needs-review') return 'Review the dialogue and linked performance in this unit.';
+  if (policy.status === 'missing-speech') return 'Prepare the isolated verified dialogue track or explicitly choose approximate sync.';
+  return null;
 }
 
 export async function previewProduction(run, stage) {
@@ -312,14 +408,16 @@ export async function previewProduction(run, stage) {
       const prompt = { zh: request.promptZh, en: request.prompt };
       items.push({ id: asset.id, type: asset.type, name: asset.name, aspectRatio: request.aspectRatio,
         attempt: awaitingAttempt(job), requestHash: stableHash({ prompt, ratio: request.aspectRatio, hashes }),
-        prompt, references });
+        prompt, references, modelNeeds: modelNeeds('images', asset.type, references) });
     }
   } else {
     const { segments, recreation } = await videoSequence(run);
     const { ready } = await approvedFiles(run, catalog);
     const required = new Set(catalog.assets.filter(item => item.selected !== false).map(item => item.id));
     for (const segment of segments) {
-      const job = await readVideoJob(run, segment.id);
+      const policy = dialoguePolicy(recreation, segment);
+      if (stage === 'lipsync' && policy.status !== 'post') continue;
+      const job = stage === 'lipsync' ? await readLipSyncJob(run, segment.id) : await readVideoJob(run, segment.id);
       if (!availableForPlan(job)) {
         existing.push({ id: segment.id, state: job.state, nodeId: job.binding?.nodeId, jobId: job.jobId });
         continue;
@@ -328,20 +426,37 @@ export async function previewProduction(run, stage) {
         blocked.push({ id: segment.id, reason: 'Prepare and confirm the chosen music before pricing video.' });
         continue;
       }
+      const dialogueBlock = nonReadyDialogue(policy);
+      if (dialogueBlock) {
+        blocked.push({ id: segment.id, reason: dialogueBlock });
+        continue;
+      }
       const missing = segment.assets.filter(id => required.has(id) && !ready.has(id));
       if (missing.length) {
         blocked.push({ id: segment.id, missing, reason: 'Required reference images need approval.' });
         continue;
       }
-      const candidate = await videoItem(run, catalog, segment, recreation, ready, fingerprints);
+      const candidate = stage === 'lipsync' ? await lipSyncItem(run, catalog, segment, recreation, ready, fingerprints)
+        : await videoItem(run, catalog, segment, recreation, ready, fingerprints);
       if (!candidate) {
-        blocked.push({ id: segment.id, reason: 'Prepare the selected motion reference before pricing video.' });
+        blocked.push({ id: segment.id, reason: stage === 'lipsync' ? 'Import the approved silent base clip before pricing lip-sync.'
+          : 'Prepare the selected motion reference before pricing video.' });
         continue;
       }
       items.push({ ...candidate, attempt: awaitingAttempt(job) });
     }
   }
-  return { stage, items, existing, blocked, quoteUnit: 'libtv_credits' };
+  const preview = { stage, items, existing, blocked, quoteUnit: 'libtv_credits',
+    knownBalance: null, knownTotalCredits: null };
+  if (stage === 'images') {
+    const selected = catalog.assets.filter(asset => asset.selected !== false);
+    preview.inventory = { total: selected.length,
+      roles: Object.fromEntries(['character', 'location', 'prop'].map(role =>
+        [role, selected.filter(asset => asset.type === role).length])),
+      readyToStage: items.length, blocked: blocked.length, alreadyStarted: existing.length };
+    preview.experiment = { min: items.length ? 1 : 0, max: items.length, candidateIds: items.map(item => item.id) };
+  }
+  return attachBudgetPreview(run, preview);
 }
 
 async function previewMusic(run) {
@@ -362,11 +477,11 @@ async function previewMusic(run) {
         throw new Error('The music plan needs a positive duration and a bilingual brief.');
       }
       const prompt = { zh: brief.zh.trim(), en: brief.en.trim() };
-      items.push({ id, type: 'music', durationMs, prompt, references: [],
+      items.push({ id, type: 'music', durationMs, prompt, references: [], modelNeeds: modelNeeds('music', 'music', []),
         attempt: awaitingAttempt(job), requestHash: stableHash({ id, durationMs, prompt }) });
     }
   }
-  return { stage: 'music', items, existing, blocked, quoteUnit: 'libtv_credits' };
+  return attachBudgetPreview(run, { stage: 'music', items, existing, blocked, quoteUnit: 'libtv_credits' });
 }
 
 function validatedCanvasUrl(value) {
@@ -383,11 +498,12 @@ function bindInputs(candidate, inputs) {
   }
   return candidate.references.map((reference, index) => {
     const input = inputs[index];
-    if (input?.id !== reference.id || (input.kind !== undefined && input.kind !== reference.kind)) {
+    if (input?.id !== reference.id || (input.kind !== undefined && input.kind !== reference.kind) ||
+        (input.role !== undefined && input.role !== reference.role)) {
       throw new Error(candidate.id + ' has different reference IDs, types or ordering.');
     }
     return { id: reference.id, nodeId: providerId(input.nodeId, 'reference node ID'),
-      ...(reference.kind ? { kind: reference.kind } : {}) };
+      ...(reference.kind ? { kind: reference.kind } : {}), ...(reference.role ? { role: reference.role } : {}) };
   });
 }
 
@@ -401,11 +517,78 @@ async function planFor(run, stage, id) {
   return readJson(path.join(planFolder(run, stage), id + '.json'));
 }
 
-export async function stageProduction(run, stage, draft) {
+async function outstandingItems(run, plan) {
+  const jobs = await Promise.all(plan.items.map(item => plan.stage === 'images' ? readJob(run, item.id)
+    : readOptionalJson(mediaJobFile(run, plan.stage, item.id))));
+  return plan.items.filter((item, index) =>
+    availableForPlan(jobs[index]) && item.attempt === awaitingAttempt(jobs[index]));
+}
+
+async function attachBudgetPreview(run, preview) {
+  const active = await readOptionalJson(activeFile(run, preview.stage));
+  if (!active) return { ...preview, budget: null, knownBalance: null, knownTotalCredits: null };
+  const plan = await planFor(run, preview.stage, active.id);
+  if (!plan.budget) return { ...preview, budget: null };
+  const queued = await outstandingItems(run, plan);
+  const current = new Map(preview.items.map(item => [item.id, item]));
+  const changed = queued.some(item => {
+    const next = selectedRecipe(current.get(item.id), item.referenceVariant);
+    return next?.requestHash !== item.requestHash;
+  });
+  const funding = remainingBudget(plan.budget, queued, await committedSinceBalance(run, plan.budget));
+  return { ...preview, budget: { planId: plan.id, approval: plan.budget.approval,
+    experiment: plan.budget.experiment ?? null, changed,
+    items: queued.map(({ id, model, type, quote, modelSelection }) => ({ id, model, type, quote, modelSelection })),
+    funding }, knownBalance: funding.availableCredits, knownTotalCredits: changed ? null : funding.requiredCredits };
+}
+
+async function committedSinceBalance(run, budget) {
+  if (!budget?.balance) return 0;
+  const observedAt = Date.parse(budget.balance.observedAt);
+  const [jobs, recorded] = await Promise.all([
+    Promise.all(stages.map(stage => readRecords(path.join(base(run), 'attempts', stage)))),
+    readRecords(path.join(base(run), 'settlements'))
+  ]);
+  const chargeByJob = new Map(recorded.map(row => [settlementKey(row.stage, row.jobId), row.chargedCredits]));
+  const amounts = jobs.flatMap((group, index) => group.filter(job => job.transport === 'libtv-mcp' &&
+    Date.parse(job.binding?.reservedAt ?? job.startedAt ?? job.updatedAt) >= observedAt).map(job => {
+    const paid = chargeByJob.get(settlementKey(stages[index], job.jobId)) ?? job.actualCredits;
+    const quoted = job.binding?.quotedCredits;
+    return paid == null && quoted == null ? null : Math.max(paid ?? 0, quoted ?? 0);
+  }));
+  return amounts.some(amount => amount === null) ? null : sumCredits(amounts);
+}
+
+async function verifiedFunding(run, plan, items) {
+  const commitments = await committedSinceBalance(run, plan.budget);
+  return requireChatBudget(plan.budget, items, commitments);
+}
+
+export async function withProductionBudgetLock(run, action) {
+  await mkdir(base(run), { recursive: true });
+  const file = path.join(base(run), 'reserve.lock');
+  let handle;
+  try {
+    handle = await open(file, 'wx', 0o600);
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Error('Another reservation is being recorded. Confirm its status before retrying.');
+    throw error;
+  }
+  try {
+    return await action();
+  } finally {
+    await handle.close();
+    await rm(file, { force: true });
+  }
+}
+
+export async function stageProduction(run, stage, draft, { requireBudget = false } = {}) {
   const preview = await previewProduction(run, stage);
   const projectId = providerId(draft?.projectId, 'project ID');
   const canvasUrl = validatedCanvasUrl(draft.canvasUrl);
   if (!Array.isArray(draft.items) || !draft.items.length) throw new Error('Provide at least one prepared canvas item.');
+  const budget = draft.budget == null && !requireBudget && stage !== 'lipsync'
+    ? null : budgetData(draft.budget, stage, draft.items.map(item => item?.id));
   const candidates = new Map(preview.items.map(item => [item.id, item]));
   const nodes = new Set();
   const items = [];
@@ -413,8 +596,11 @@ export async function stageProduction(run, stage, draft) {
     const candidate = candidates.get(entry?.id);
     if (!candidate) throw new Error('An item is duplicated, already started, blocked, or missing from the local plan.');
     const recipe = selectedRecipe(candidate, entry.referenceVariant);
-    if (!recipe || ((candidate.variants || stage === 'music') && entry.requestHash !== recipe.requestHash)) {
+    if (!recipe || ((budget || candidate.variants || stage === 'music') && entry.requestHash !== recipe.requestHash)) {
       throw new Error('The selected reference variant or request hash changed. Reopen the current preview.');
+    }
+    if (['dialogue-driven', 'post-required'].includes(recipe.audioSync) && !budget) {
+      throw new Error('Stage the selected speech route with a verified budget.');
     }
     candidates.delete(candidate.id);
     const nodeId = providerId(entry.nodeId, 'canvas node ID');
@@ -423,12 +609,12 @@ export async function stageProduction(run, stage, draft) {
     const model = modelId(entry.model);
     const aspectRatio = stage === 'music' ? null : entry.aspectRatio;
     if (stage !== 'music' && (typeof aspectRatio !== 'string' || !/^[1-9]\d{0,4}:[1-9]\d{0,4}$/.test(aspectRatio) ||
-      (stage === 'images' && candidate.aspectRatio !== aspectRatio))) {
+      (['images', 'lipsync'].includes(stage) && candidate.aspectRatio !== aspectRatio))) {
       throw new Error('An image draft must match its required aspect ratio; video ratios must be valid.');
     }
     const durationMs = stage === 'images' ? null : entry.durationMs;
     if (stage !== 'images' && (!Number.isSafeInteger(durationMs) || durationMs < candidate.durationMs ||
-        (stage === 'videos' && durationMs > 600000))) {
+      (stage !== 'music' && durationMs > 600000))) {
       throw new Error('The draft duration must cover its planned output.');
     }
     const settings = canonicalSettings(entry.settings ?? {});
@@ -440,11 +626,15 @@ export async function stageProduction(run, stage, draft) {
       attempt: candidate.attempt, requestHash: recipe.requestHash,
       ...(candidate.variants ? { referenceVariant: recipe.id, audioSync: recipe.audioSync } : {}),
       ...(stage === 'music' ? { minimumDurationMs: candidate.durationMs } : {}),
+      ...(stage === 'lipsync' ? { baseGeometry: candidate.baseGeometry } : {}),
       sourceRange: candidate.sourceRange ?? null, inputs: bindInputs({ ...candidate, references: recipe.references }, entry.inputs),
-      count: 1, settings, quote: quoteData(entry.quote) };
+      count: 1, settings, quote: quoteData(entry.quote),
+      ...(budget ? { approvalChannel: budget.approval, type: candidate.type,
+        modelSelection: modelSelectionData(entry.modelSelection, model,
+          recipe.modelNeeds?.required ?? requiredCapabilities(stage, recipe.references), modelId) } : {}) };
     items.push({ ...item, digest: stableHash({ projectId, stage, item }) });
   }
-  const spec = { version: 1, stage, projectId, canvasUrl, items };
+  const spec = { version: budget ? 2 : 1, stage, projectId, canvasUrl, items, ...(budget ? { budget } : {}) };
   const id = stableHash(spec);
   const plan = { ...spec, id };
   await writeJson(path.join(planFolder(run, stage), id + '.json'), plan);
@@ -454,13 +644,20 @@ export async function stageProduction(run, stage, draft) {
   const pending = items.filter((_, index) => !receipts[index]);
   return { ...plan, unknown, totalCredits: unknown.length ? null : sumCredits(items.map(item => item.quote.credits)),
     previouslyApproved: items.filter((item, index) => receipts[index] && quoteIsCurrent(item.quote)).map(item => item.id),
-    pendingCredits: pending.some(item => !quoteIsCurrent(item.quote)) ? null : sumCredits(pending.map(item => item.quote.credits)) };
+    pendingCredits: pending.some(item => !quoteIsCurrent(item.quote)) ? null : sumCredits(pending.map(item => item.quote.credits)),
+    ...(budget ? { funding: remainingBudget(budget, items, await committedSinceBalance(run, budget)),
+      inventory: preview.inventory, allocation: { count: items.length, ids: items.map(item => item.id) } } : {}) };
 }
 
-export async function approveProduction(run, stage, id, total) {
+export async function approveProduction(run, stage, id, total, { requireBudget = false } = {}) {
   const active = await readJson(activeFile(run, stage));
   if (id !== active.id) throw new Error('Approve the latest draft for this stage.');
   const plan = await planFor(run, stage, id);
+  if (requireBudget && !plan.budget) throw new Error('Stage a fresh quote and budget before approval.');
+  if (plan.budget) {
+    const outstanding = await outstandingItems(run, plan);
+    await verifiedFunding(run, plan, outstanding);
+  }
   const existing = await Promise.all(plan.items.map(item => readOptionalJson(receiptFile(run, item.digest))));
   const pending = plan.items.filter((_, index) => !existing[index]);
   if (pending.some(item => !quoteIsCurrent(item.quote))) {
@@ -468,7 +665,7 @@ export async function approveProduction(run, stage, id, total) {
   }
   const expected = sumCredits(pending.map(item => item.quote.credits));
   if (credits(total) !== expected) throw new Error('Approval must match the pending quoted credits of ' + expected + '.');
-  const freshItems = pending.filter(item => item.referenceVariant || stage === 'music');
+  const freshItems = pending.filter(item => plan.budget || item.referenceVariant || stage === 'music');
   if (freshItems.length) {
     const preview = await previewProduction(run, stage);
     const candidates = new Map(preview.items.map(item => [item.id, item]));
@@ -488,7 +685,7 @@ export async function approveProduction(run, stage, id, total) {
   return { planId: id, stage, approvedAt, newlyApproved: pending.map(item => item.id), approvedCredits: expected };
 }
 
-export async function productionBinding(run, stage, { planId, id, observedJob, previous }) {
+export async function productionBinding(run, stage, { planId, id, observedJob, previous, requireBudget = false }) {
   const active = await readJson(activeFile(run, stage));
   const plan = await planFor(run, stage, planId);
   const staged = plan.items.find(item => item.id === id);
@@ -505,6 +702,8 @@ export async function productionBinding(run, stage, { planId, id, observedJob, p
   if (observedJob) {
     providerId(observedJob, 'observed job ID');
   } else {
+    if (requireBudget && !current.budget) throw new Error('Legacy tasks can be recovered. Stage a new quote and budget before a fresh submission.');
+    if (current.budget) await verifiedFunding(run, current, await outstandingItems(run, current));
     const receipt = await readOptionalJson(receiptFile(run, staged.digest));
     if (!receipt || !quoteIsCurrent(staged.quote)) {
       throw new Error('This LibTV item requires your confirmation of a current quote before submission.');
@@ -514,10 +713,13 @@ export async function productionBinding(run, stage, { planId, id, observedJob, p
     model: staged.model, aspectRatio: staged.aspectRatio, durationMs: staged.durationMs,
     count: staged.count ?? 1, settings: staged.settings ?? {},
     ...(staged.referenceVariant ? { referenceVariant: staged.referenceVariant, audioSync: staged.audioSync } : {}),
-    ...(staged.referenceVariant || stage === 'music' ? { requestHash: staged.requestHash } : {}),
+    ...(staged.referenceVariant || stage === 'music' || stage === 'lipsync' ? { requestHash: staged.requestHash } : {}),
     ...(stage === 'music' ? { minimumDurationMs: staged.minimumDurationMs } : {}),
+    ...(stage === 'lipsync' ? { baseGeometry: staged.baseGeometry } : {}),
     ...(staged.sourceRange ? { sourceRange: staged.sourceRange } : {}),
     inputs: staged.inputs, quotedCredits: staged.quote?.credits ?? null,
+    ...(current.budget ? { approvalChannel: current.budget.approval, reservedAt: new Date().toISOString(),
+      modelSelection: staged.modelSelection } : {}),
     approval: observedJob ? 'observed_canvas_run' : 'confirmed_quote' };
 }
 
@@ -548,20 +750,21 @@ async function saveMediaJob(run, stage, job) {
   return job;
 }
 
-function reserveMedia(run, stage, id, { planId, observedJob } = {}) {
-  return withMediaLock(run, stage, id, async () => {
+function reserveMedia(run, stage, id, { planId, observedJob, requireBudget = false } = {}) {
+  return withProductionBudgetLock(run, () => withMediaLock(run, stage, id, async () => {
     const previous = await readOptionalJson(mediaJobFile(run, stage, id));
     if (!availableForPlan(previous)) return { ...previous, submit: false };
-    const binding = await productionBinding(run, stage, { planId, id, observedJob, previous });
+    const binding = await productionBinding(run, stage, { planId, id, observedJob, previous, requireBudget });
     const job = { id, transport: 'libtv-mcp', binding, idempotencyKey: randomUUID(),
       state: observedJob ? 'submitted' : 'submitting', jobId: observedJob ?? null, startedAt: new Date().toISOString() };
     await saveMediaJob(run, stage, job);
     return { ...job, submit: !observedJob };
-  });
+  }));
 }
 
 export const reserveVideo = (run, id, options) => reserveMedia(run, 'videos', id, options);
 export const reserveMusic = (run, id, options) => reserveMedia(run, 'music', id, options);
+export const reserveLipSync = (run, id, options) => reserveMedia(run, 'lipsync', id, options);
 
 function probeVideo(file) {
   const result = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'V:0', '-show_entries',
@@ -588,6 +791,35 @@ function importVideo(id, source, binding) {
   return { file: 'production/clips/' + id + '.mp4', ...info };
 }
 
+function importLipSync(id, source, binding) {
+  const info = probeVideo(source);
+  const base = binding.baseGeometry;
+  if (info.width !== base.width || info.height !== base.height || Math.abs(info.durationMs - base.durationMs) > 60) {
+    throw new Error('The lip-sync result must preserve base clip resolution and duration.');
+  }
+  return { file: 'production/lipsync-clips/' + id + '.mp4', ...info };
+}
+
+async function prepareLipSyncBase(run, id, source, sourceRange) {
+  const file = 'production/lipsync-input/' + id + '.mp4';
+  const destination = localFile(run, file);
+  await mkdir(path.dirname(destination), { recursive: true });
+  const temporary = destination + '.' + randomUUID() + '.mp4';
+  try {
+    const duration = (sourceRange.endMs - sourceRange.startMs) / 1000;
+    const result = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', source, '-map', '0:v:0', '-an',
+      '-t', String(duration), '-c:v', 'libx264', '-threads', '2', '-preset', 'veryfast', '-crf', '16',
+      '-movflags', '+faststart', temporary], { encoding: 'utf8', timeout: 120000, maxBuffer: 1024 * 1024 });
+    if (result.error || result.status !== 0) throw new Error('Could not prepare the silent lip-sync base clip.');
+    const info = probeVideo(temporary);
+    if (Math.abs(info.durationMs - duration * 1000) > 60) throw new Error('The lip-sync base timing does not match the source range.');
+    await rename(temporary, destination);
+    return { file, ...info };
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
 function importMusic(id, source, binding) {
   const result = spawnSync('ffprobe', ['-v', 'error', '-show_entries',
     'stream=codec_type,duration:format=duration', '-of', 'json', source],
@@ -608,7 +840,7 @@ function importMusic(id, source, binding) {
 function recordMedia(run, stage, id, options, importFile) {
   return withMediaLock(run, stage, id, async () => {
     let job = await readOptionalJson(mediaJobFile(run, stage, id));
-    const mediaType = stage === 'music' ? 'music' : 'video';
+    const mediaType = stage === 'music' ? 'music' : stage === 'lipsync' ? 'lip-sync video' : 'video';
     if (!job || !running.includes(job.state)) throw new Error('Reserve an active ' + mediaType + ' item before recording a job.');
     if (options.jobId) {
       providerId(options.jobId, 'provider job ID');
@@ -630,7 +862,9 @@ function recordMedia(run, stage, id, options, importFile) {
         await copyFile(source, temp);
         await rename(temp, destination);
       }
-      return saveMediaJob(run, stage, { ...job, state: 'ready', ...info });
+      const lipSyncBase = stage === 'videos' && job.binding.audioSync === 'post-required'
+        ? await prepareLipSyncBase(run, id, destination, job.binding.sourceRange) : null;
+      return saveMediaJob(run, stage, { ...job, state: 'ready', ...info, ...(lipSyncBase ? { lipSyncBase } : {}) });
     }
     if (!options.jobId && options.actualCredits === undefined) throw new Error('Provide a job ID, a finished file, or a confirmed failure.');
     return saveMediaJob(run, stage, job);
@@ -639,6 +873,7 @@ function recordMedia(run, stage, id, options, importFile) {
 
 export const recordVideo = (run, id, options) => recordMedia(run, 'videos', id, options, importVideo);
 export const recordMusic = (run, id, options) => recordMedia(run, 'music', id, options, importMusic);
+export const recordLipSync = (run, id, options) => recordMedia(run, 'lipsync', id, options, importLipSync);
 
 function retryMedia(run, stage, id) {
   return withMediaLock(run, stage, id, async () => {
@@ -650,25 +885,51 @@ function retryMedia(run, stage, id) {
 
 export const retryVideo = (run, id) => retryMedia(run, 'videos', id);
 export const retryMusic = (run, id) => retryMedia(run, 'music', id);
+export const retryLipSync = (run, id) => retryMedia(run, 'lipsync', id);
 
-export async function completedClips(run) {
+async function hasClip(run, job, segment) {
+  if (job?.state !== 'ready' || job.binding?.sourceRange?.startMs !== segment.startMs ||
+      job.binding.sourceRange.endMs !== segment.endMs) return false;
+  try {
+    return (await stat(localFile(run, job.file))).isFile();
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+export async function completedClips(run, { ids, allowIncomplete = false } = {}) {
   const { segments, recreation } = await videoSequence(run);
   if (recreation?.status === 'pending-music') throw new Error('Prepare the chosen soundtrack before assembly.');
+  if (ids !== undefined && (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length ||
+    ids.some(id => !segments.some(segment => segment.id === id)))) {
+    throw new Error('Choose unique prepared segment IDs for partial assembly.');
+  }
+  const selected = ids ? segments.filter(segment => ids.includes(segment.id)) : segments;
   const catalog = recreation ? await loadCatalog(run) : null;
   const ready = catalog ? (await approvedFiles(run, catalog)).ready : null;
   const fingerprints = new Map();
   const clips = [];
-  for (const segment of segments) {
-    const job = await readVideoJob(run, segment.id);
-    if (job?.state !== 'ready' || job.binding.sourceRange.startMs !== segment.startMs ||
-        job.binding.sourceRange.endMs !== segment.endMs || !(await stat(localFile(run, job.file))).isFile()) {
+  for (const segment of selected) {
+    let job = await readVideoJob(run, segment.id);
+    if (!(await hasClip(run, job, segment))) {
+      if (allowIncomplete) continue;
       throw new Error('Segment ' + segment.id + ' needs an approved video result before assembly.');
     }
     if (recreation) {
       const candidate = await videoItem(run, catalog, segment, recreation, ready, fingerprints);
       const recipe = selectedRecipe(candidate, job.binding.referenceVariant);
       if (!recipe || recipe.requestHash !== job.binding.requestHash) {
+        if (allowIncomplete) continue;
         throw new Error('The approved video for ' + segment.id + ' uses a different recreation plan.');
+      }
+      if (recipe.audioSync === 'post-required') {
+        const expected = await lipSyncItem(run, catalog, segment, recreation, ready, fingerprints);
+        job = await readLipSyncJob(run, segment.id);
+        if (!expected || job?.binding?.requestHash !== expected.requestHash || !(await hasClip(run, job, segment))) {
+          if (allowIncomplete) continue;
+          throw new Error('Segment ' + segment.id + ' needs its approved lip-sync result before assembly.');
+        }
       }
     }
     clips.push({ path: job.file, startMs: segment.startMs, endMs: segment.endMs });
@@ -692,15 +953,35 @@ async function readRecords(folder) {
   return Promise.all(files.filter(name => name.endsWith('.json')).map(name => readJson(path.join(folder, name))));
 }
 
+const settlementKey = (stage, jobId) => stableHash([stage, jobId]);
+
+export async function recordSettlement(run, value) {
+  const stage = stageName(value?.stage);
+  const jobId = providerId(value.jobId, 'settled job ID');
+  const jobs = await readRecords(path.join(base(run), 'attempts', stage));
+  const attempts = jobs.filter(job => job.jobId === jobId && job.transport === 'libtv-mcp');
+  if (attempts.length !== 1) throw new Error('Settlement must refer to one recorded LibTV job in this stage.');
+  const settlement = { stage, jobId, ...settlementData(value), recordedAt: new Date().toISOString() };
+  await writeJson(path.join(base(run), 'settlements', settlementKey(stage, jobId) + '.json'), settlement);
+  return settlement;
+}
+
 export async function productionReport(run) {
   const stagesWithAttempts = await Promise.all(stages.map(stage => readRecords(path.join(base(run), 'attempts', stage))));
   const usage = await readOptionalJson(path.join(base(run), 'usage.json'));
-  const attempts = stagesWithAttempts.flatMap((jobs, index) => jobs.map(job => ({
-    stage: stages[index], id: job.assetId ?? job.id, state: job.state, provider: job.transport,
-    jobId: job.jobId ?? null, planId: job.binding?.planId ?? null,
-    quotedLibTVCredits: job.binding?.quotedCredits ?? null, actualLibTVCredits: job.actualCredits ?? null,
-    ...(job.detail ? { detail: job.detail } : {})
-  })));
+  const settlements = new Map((await readRecords(path.join(base(run), 'settlements')))
+    .map(record => [settlementKey(record.stage, record.jobId), record]));
+  const attempts = stagesWithAttempts.flatMap((jobs, index) => jobs.map(job => {
+    const stage = stages[index];
+    const settlement = settlements.get(settlementKey(stage, job.jobId));
+    const quoted = job.binding?.quotedCredits ?? null;
+    const actual = settlement ? settlement.netCredits : job.actualCredits ?? null;
+    return { stage, id: job.assetId ?? job.id, state: job.state, provider: job.transport,
+      jobId: job.jobId ?? null, planId: job.binding?.planId ?? null, model: job.binding?.model ?? job.model ?? null,
+      quotedLibTVCredits: quoted, actualLibTVCredits: actual,
+      varianceCredits: quoted === null || actual === null ? null : difference(actual, quoted),
+      ...(settlement ? { settlement } : {}), ...(job.detail ? { detail: job.detail } : {}) };
+  }));
   const libtv = attempts.filter(attempt => attempt.provider === 'libtv-mcp');
   const confirmed = await Promise.all(stages.map(async stage => {
     const active = await readOptionalJson(activeFile(run, stage));
@@ -714,6 +995,8 @@ export async function productionReport(run) {
     confirmedQuotes: confirmed.flat(),
     approvalHistory: await readRecords(path.join(base(run), 'approvals')),
     verifiedLibTVCredits: sumCredits(libtv.flatMap(attempt => attempt.actualLibTVCredits ?? [])),
+    knownGrossLibTVCredits: sumCredits(libtv.flatMap(attempt => attempt.settlement?.chargedCredits ?? [])),
+    knownRefundLibTVCredits: sumCredits(libtv.flatMap(attempt => attempt.settlement?.refundCredits ?? [])),
     actualLibTVCredits: libtv.length && libtv.every(attempt => attempt.actualLibTVCredits !== null)
       ? sumCredits(libtv.map(attempt => attempt.actualLibTVCredits)) : null,
     observedWorkBuddyCredits: usage?.workbuddyCredits ?? null,

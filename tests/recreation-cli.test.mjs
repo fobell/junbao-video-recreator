@@ -76,8 +76,13 @@ test('CLI rebuild keeps separate visual cuts, packages aligned audio, and resume
 
   const { items: [item] } = await json('plan', '--stage', 'music');
   const draft = path.join(directory, 'quote.json');
-  await writeJson(draft, { projectId: 'mock-project', items: [{ id: item.id, nodeId: 'mock-bgm', model: 'music-model',
+  await writeJson(draft, { projectId: 'mock-project',
+    budget: { approval: 'chat', balance: { credits: 5, source: 'libtv-mcp', reference: 'synthetic-balance',
+      observedAt: new Date().toISOString() } },
+    items: [{ id: item.id, nodeId: 'mock-bgm', model: 'music-model',
     durationMs: item.durationMs, requestHash: item.requestHash, inputs: [],
+    modelSelection: { reason: text('覆盖完整测试时长', 'Covers the planned test duration'), contractRef: 'synthetic-contract',
+      capabilities: [] },
     quote: { source: 'libtv-mcp', reference: 'synthetic-quote', credits: 1.25 } }] });
   const stage = await json('stage', '--stage', 'music', '--draft', draft);
   await assert.rejects(execute('reserve-music', '--plan', stage.id), error => /requires your confirmation/u.test(error.stderr));
@@ -96,4 +101,42 @@ test('CLI rebuild keeps separate visual cuts, packages aligned audio, and resume
   const scored = await json('assemble', source, '--clips', clipFile);
   assert.equal(scored.audio.mode, 'generated');
   assert.equal(scored.audio.outputDurationMs, 5000);
+  assert.equal(scored.frameRate, 24);
+  const oneClip = path.join(directory, '第二段.json');
+  await writeJson(oneClip, [{ path: generated, startMs: 2000, endMs: 5000 }]);
+  const section = await json('assemble', source, '--segment', 'u002', '--clips', oneClip);
+  assert.equal(section.audio.mode, 'generated');
+  assert.equal(section.audio.outputDurationMs, 3000);
+  assert.equal(section.frameRate, 24);
+  assert.equal(section.section, 'u002');
+  const finalBundle = await json('package');
+  assert.equal(finalBundle.videoComplete, true, 'assembling one unit preserves the complete export');
+  const { stdout: manifest } = await run('unzip', ['-p', finalBundle.path, 'manifest.json']);
+  assert.deepEqual(JSON.parse(manifest).sections, ['assembly-sections/u002.json']);
+
+  await writeJson(draft, { projectId: 'mock-project',
+    budget: { approval: 'chat', balance: { credits: 10, source: 'libtv-mcp', reference: 'video-balance',
+      observedAt: new Date().toISOString() } },
+    items: videos.items.map(entry => ({
+      id: entry.id, nodeId: 'mock-' + entry.id, model: 'video-model', aspectRatio: entry.aspectRatio,
+      referenceVariant: entry.referenceVariant, requestHash: entry.requestHash, durationMs: entry.durationMs,
+      inputs: entry.references.map(reference => ({ id: reference.id, nodeId: 'node-' + reference.id })),
+      modelSelection: { reason: text('支持分镜参考', 'Supports storyboard input'), contractRef: 'synthetic-video-contract',
+        capabilities: entry.modelNeeds.required },
+      quote: { source: 'libtv-mcp', reference: 'synthetic-' + entry.id, credits: 1 }
+    })) });
+  const stagedVideo = await json('stage', '--stage', 'videos', '--draft', draft);
+  await json('approve', '--stage', 'videos', '--plan', stagedVideo.id, '--credits', '2');
+  for (const entry of videos.items) {
+    assert.equal((await json('reserve-video', '--segment', entry.id, '--plan', stagedVideo.id)).submit, true);
+    const recorded = await json('record-video', '--segment', entry.id, '--job', 'task-' + entry.id, '--file', generated, '--source', source);
+    if (entry.id === 'u001') {
+      assert.equal(recorded.completedUnits, 1);
+      assert.equal(recorded.assembly, undefined);
+    } else {
+      assert.equal(recorded.assemblyError, undefined);
+      assert.equal(recorded.assembly.durationMs, 5000);
+      assert.equal(recorded.assembly.audio.mode, 'generated');
+    }
+  }
 });
